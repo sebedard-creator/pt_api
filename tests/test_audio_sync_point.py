@@ -33,6 +33,37 @@ def snapshot(session):
 
 
 class AudioSyncPointTests(unittest.TestCase):
+    def test_compact_sync_offsets_are_not_source_or_length_fields(self):
+        for width, offset in ((2, 10_000), (3, 80_000)):
+            with self.subTest(width=width):
+                payload = bytearray(struct.pack("<I", 1) + b"S")
+                payload.extend(bytes((0, 0, 0x30 + width, 0, 0)))
+                payload.extend(offset.to_bytes(width, "little"))
+                payload.extend((192_000).to_bytes(3, "little"))
+                payload.extend(bytes.fromhex("feff00000000ffff04000400"))
+                payload.extend(bytes(21) + b"\xff" * 4 + bytes(2) + bytes(range(16)))
+                region = block(5, 0x2628, [payload])
+                session = make_session(
+                    [block(11, 0x2629, [region])],
+                    [playlist("TRACK", [event(0, offset), event(0, offset + 300_000)])], None,
+                )
+                before = snapshot(session)
+                self.assertEqual([(r["src_offset_samples"], r["start_samples"], r["end_samples"])
+                                  for r in session.get_timeline_clips()],
+                                 [(0, 0, 192_000), (0, 300_000, 492_000)])
+                with self.assertRaisesRegex(NotImplementedError, "reading only"):
+                    session._editable_audio_clip_info_by_id(0)
+                self.assertEqual(snapshot(session), before)
+                region.block_type = 4
+                with self.assertRaisesRegex(ValueError, "selector"):
+                    session.get_clips()
+                region.block_type = 5
+                for bad in (payload[:-1], payload + b"\x00",
+                            payload[:-55] + b"\0" + payload[-54:]):
+                    region.items[0] = bad
+                    with self.assertRaisesRegex(ValueError, "suffix"):
+                        session.get_timeline_clips()
+
     def test_native_unsigned_sync_offset_length_and_audible_bounds(self):
         session = sync_session()
         before = snapshot(session)
@@ -134,6 +165,7 @@ class AudioSyncPointTests(unittest.TestCase):
             lambda s: s.trim_clip_tail("SYNC_TAKE", 1740384700),
             lambda s: s.keep_clip_regions("SYNC_TAKE", [(1740341200, 1740384700)]),
             lambda s: s.set_clip_gain("SYNC_TAKE", 6),
+            lambda s: s.set_clip_gain_automation("SYNC_TAKE", [(0, 6)]),
         )
         for operation in operations:
             with self.subTest(operation=operation):
@@ -173,6 +205,16 @@ NATIVE = Path(__file__).parent / "fixtures" / "audio_sync_point" / "native.ptx"
 
 @unittest.skipUnless(NATIVE.is_file(), "Private native Sync Point fixture unavailable")
 class NativeAudioSyncPointTests(unittest.TestCase):
+    def test_nonzero_static_metadata_on_shared_records_is_readable(self):
+        s = ProToolsSession(str(NATIVE))
+        before = snapshot(s)
+        for i in range(13):
+            name = s._audio_clip_info_by_id(i)["name"]
+            expected = -6.923076629638672 if i >= 6 else 0.0
+            self.assertEqual(s.get_clip_gain_automation(name),
+                             [{"source_sample": 0, "db": expected}])
+        self.assertEqual(snapshot(s), before)
+
     def test_audio_only_read_matches_native_capture_and_noop_save_is_identical(self):
         original = NATIVE.read_bytes()
         self.assertEqual(hashlib.sha256(original).hexdigest(),
@@ -180,7 +222,7 @@ class NativeAudioSyncPointTests(unittest.TestCase):
         session = ProToolsSession(str(NATIVE))
         self.assertEqual(len(session.get_clips()), 13)
         rows = session.get_timeline_clips(False)
-        self.assertEqual(len(rows), 14)
+        self.assertEqual(len(rows), 13)
         target = next(row for row in rows if row["clip_name"] == "SIM_020_06-17.L")
         self.assertEqual((target["start_samples"], target["length_samples"], target["end_samples"]),
                          (1740341136, 43697, 1740384833))
@@ -199,7 +241,14 @@ class NativeAudioSyncPointTests(unittest.TestCase):
         before = snapshot(session)
         rows = session.get_timeline_clips()
         self.assertEqual(len(rows), 27)
-        self.assertEqual(sum(row["is_fade"] for row in rows), 13)
+        self.assertEqual(sum(row["is_fade"] for row in rows), 14)
+        # The final event's +15 byte is 03, but the native tail marks a
+        # 7,927-sample fade-out. Its index 4 also exists in the audio list.
+        self.assertEqual(max(r["end_samples"] for r in rows if r["track"] == "1PS"),
+                         1740471127)
+        self.assertTrue(rows[-1]["is_fade"])
+        self.assertEqual(rows[-1]["length_samples"], 7927)
+        self.assertEqual(rows[-1]["clip_name"], rows[-2]["clip_name"])
         for anchor, duration, clip_name in (
             (1740137918, 337, "SIM_020-TCE_06.L"),
             (1740384833, 2160, "SIM_020-TCE_07.L"),

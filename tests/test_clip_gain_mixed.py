@@ -158,15 +158,15 @@ class MixedClipGainTests(unittest.TestCase):
             with self.assertRaises(ValueError): s.set_clip_gain('A', 6)
             self.assertEqual(snapshot(s), before, variant)
 
-    def test_unverified_two_and_five_node_records_are_not_guessed(self):
+    def test_two_and_five_node_records_preserve_verified_general_geometry(self):
         for count, size, nodes in ((2, 0x1e, ENVELOPE[22:38]),
                                     (5, 0x36, ENVELOPE[22:] + struct.pack('<If', 700000, 0))):
             raw = struct.pack('<4sI2xIHI2x', b'\x01\x46\x01\x00', size, count, 4, count - 1) + nodes
             s, _, _, _ = mixed_session([raw, static(3)])
             before = snapshot(s)
-            with self.assertRaisesRegex(NotImplementedError, 'record size 0x%x' % size):
-                s.set_clip_gain('A', 6)
-            self.assertEqual(snapshot(s), before)
+            s.set_clip_gain('A', 6)
+            self.assertEqual(s._validated_clip_gain_dictionary()[2][0][1], raw)
+            self.assertNotEqual(snapshot(s), before)
 
     def test_envelope_header_count_flags_reserved_and_nodes_are_validated(self):
         for envelope in (ENVELOPE, ENVELOPE_THREE):
@@ -295,10 +295,8 @@ class MixedClipGainTests(unittest.TestCase):
             elif variant == 'bad_static':
                 d.items[0][4 + len(ENVELOPE) + 8] ^= 1
             else:
-                row = bytearray(ENVELOPE[:-16])
-                struct.pack_into('<I', row, 4, 0x1e)
-                struct.pack_into('<I', row, 10, 2)
-                struct.pack_into('<I', row, 16, 1)
+                row = bytearray(ENVELOPE[:31])
+                struct.pack_into('<I', row, 4, 0x17)
                 d.items[0] = bytearray(struct.pack('<I', 2) + static(3) + row)
             before = snapshot(s)
             error = NotImplementedError if variant == 'unknown_record' else ValueError

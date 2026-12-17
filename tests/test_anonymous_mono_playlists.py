@@ -70,7 +70,69 @@ def snapshot(session):
     return [b.to_bytes()[0] for b in session.root_items]
 
 
+def legacy_mixed():
+    # Two Audio descriptors / three playlists, plus a separate MIDI slot.
+    s = anonymous_session(("A", "B", "M"))
+    root = s._root_blocks(0x1015)[0]
+    root.block_type = 1
+    root.items = [bytearray(struct.pack("<I", 2)), *root.items[1:3]]
+    for i, entry in enumerate(root.items[1:]):
+        entry.block_type = 6
+        channels = struct.pack("<HH", 1, 2) if i else bytes(2)
+        tail = bytes([i]) + struct.pack("<I", i + 1) + channels + bytes(4)
+        tail += MARKER + b"opaqueID" + bytes([i, 0, i]) + bytes(4)
+        entry.items = [entry.items[0][:5] + tail]
+    display = s._root_blocks(0x2519)[0]
+    display.block_type = 7
+    for i, mirror in enumerate(display.get_all_blocks(0x251a)):
+        mirror.block_type = 7
+        data = mirror.items[0]
+        data[0] = int(i % 3 == 2)
+        data[-42] = data[-2] = int(i % 3 == 1)
+    slots = s._root_blocks(0x2624)[0]
+    for i, slot in enumerate(slots.items[1:3]):
+        slot.block_type = 3
+        slot.items.append(bytearray(struct.pack("<IHHI", i, 1, i, 0xffff0000)))
+    slots.items[3] = block(4, 0x2620, slots.items[3].items[0].items)
+    s.root_items.append(block(1, 0x1058, [struct.pack("<I", 1),
+                       block(3, 0x1057, [bytearray(struct.pack("<I", 1) + b"M" + bytes(4))])]))
+    s._root_blocks(0x1054)[0].items[1] = playlist("A")
+    return s
+
 class AnonymousMonoPlaylistTests(unittest.TestCase):
+    def test_legacy_stereo_and_midi_names_stay_separate_and_read_only(self):
+        s = legacy_mixed()
+        before = snapshot(s)
+        self.assertEqual(s.get_tracks(), ["A", "B", "B"])
+        self.assertEqual(s.get_midi_tracks(), ["M"])
+        for op in (s.fill_anonymous_playlist_names, s._validated_main_playlists,
+                   lambda: s.rename_track("A", "OTHER")):
+            with self.assertRaises(ValueError):
+                op()
+        self.assertEqual(before, snapshot(s))
+
+    def test_legacy_ambiguous_channel_or_midi_order_is_not_guessed(self):
+        for variant in ("ordinal", "mirror", "midi", "slot", "version", "name"):
+            s = legacy_mixed()
+            desc = s._root_blocks(0x1015)[0].items[2]
+            slots = s._root_blocks(0x2624)[0].items
+            if variant == "ordinal":
+                desc.items[0][12] = 1
+            elif variant == "mirror":
+                s._root_blocks(0x2519)[0].items[6].items[0][-2] = 0
+            elif variant == "midi":
+                s._root_blocks(0x1058)[0].items[1].items[0][4] = ord("X")
+            elif variant == "slot":
+                slots[2], slots[3] = slots[3], slots[2]
+            elif variant == "version":
+                desc.block_type = 8
+            else:
+                s._root_blocks(0x1054)[0].items[2] = playlist("M")
+            before = snapshot(s)
+            with self.subTest(variant=variant), self.assertRaises(ValueError):
+                s.get_tracks()
+            self.assertEqual(before, snapshot(s))
+
     def test_read_names_for_one_two_and_three_mono_tracks_without_mutation(self):
         for names in (('ONE',), ('MONO A', 'MONO B'), ('PISTE É', 'SECOND', 'THIRD')):
             with self.subTest(names=names):

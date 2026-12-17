@@ -71,6 +71,45 @@ def add_marker_track_catalogue(session, names):
 
 
 class MarkerTests(unittest.TestCase):
+    def test_tick_and_sample_markers_use_the_correct_clocks(self):
+        from tests.test_tempo_gain_170 import make_musical_session
+
+        session, ruler = make_session()
+        session.frame_rate_enum = 2  # 25 fps
+        session.root_items.extend(make_musical_session(((0, 120), (3_840_000, 60))).root_items)
+        epoch = (1 << 62) + 10**12
+        for i, value in enumerate((epoch, 96_000, epoch + 5_760_000)):
+            name = "M%d" % i
+            session.add_marker(name, 0)
+            payload = marker_blocks(ruler)[-1].items[0]
+            if value >= epoch:
+                payload[2] = 1
+            struct.pack_into("<QQ", payload, 10 + len(name), value, value)
+        before = ruler.to_bytes()[0]
+        self.assertEqual([m["timecode"] for m in session.get_markers()],
+                         ["00:00:00:00", "00:00:02:00", "00:00:04:00"])
+        with self.assertRaises(ValueError):
+            session.add_marker("AMBIGUOUS", 1 << 62)
+        self.assertEqual(ruler.to_bytes()[0], before)
+        session.root_items = session.root_items[:2]
+        with self.assertRaisesRegex(ValueError, "tempo map"):
+            session.get_markers()
+
+    def test_older_short_marker_ruler_read_does_not_authorize_edits(self):
+        session, ruler = make_session()
+        session.add_marker("POINT", 48_048)
+        ruler.block_type = 4
+        ruler.items[-1] = bytes(4)
+        marker_blocks(ruler)[0].block_type = 14
+        before = ruler.to_bytes()[0]
+        self.assertEqual(session.get_markers(),
+                         [{"index": 1, "name": "POINT", "timecode": "00:00:01:00"}])
+        with self.assertRaises(ValueError):
+            session.add_marker("NEW", 0)
+        with self.assertRaises(ValueError):
+            session.delete_marker(index=1)
+        self.assertEqual(ruler.to_bytes()[0], before)
+
     def test_add_marker_preserves_structure_and_wipes_template_offsets(self):
         session, ruler = make_session()
 

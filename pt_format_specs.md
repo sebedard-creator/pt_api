@@ -1,8 +1,8 @@
 # Spécifications binaires du format Pro Tools (`.ptx`)
 
-*(Spécification du code courant de `pt_api`, version1.6.3 : lecture des Sync Points audio (§5.1), catalogues de fades inutilisés et crossfades compacts (§7.1). Le correctif d'ordre des événements du builder de1.6.2 est conservé. Les checkpoints et statuts historiques de l'annexe gardent leur contexte d'origine; ils ne remplacent pas les règles courantes. Les profils exclus/reportés ne deviennent pas pris en charge par un changement de version.)*
+**Portée : v1.7.0.** Les ajouts musicaux (§10.13), l’origine et la vidéo (§1.4.1 et §4.4), le MIDI (§4.3), le mixeur (§10.14–10.15), les extensions de montage, de médias et de marqueurs (§5, §6 et §8), les courbes de gain (§9.6) et les correctifs de cette passe sont propres à la version 1.7.0. Les preuves historiques de l'annexe A datent de leurs essais respectifs; en cas de divergence, les contrats des sections 1 à 12 prévalent.
 
-Ce document décrit exactement les structures que le code courant lit, valide, modifie et sérialise. Une structure dite « observée » provient des sessions de référence; une structure dite « prise en charge » possède un chemin explicite dans `pt_api.py`. Les zones non interprétées sont conservées telles quelles et ne doivent pas être déduites par heuristique.
+Une structure « observée » provient des sessions de référence. Une opération « prise en charge » possède un chemin explicite dans `pt_api.py`. Les zones inconnues sont préservées, sans reconstitution par heuristique. Un aller-retour exact de l'API ne vaut pas, à lui seul, ouverture dans Pro Tools. En particulier, les éditions MIDI et mixeur de §4.3 et §10.14–10.15 sont vérifiées sur fichiers, sans validation applicative.
 
 ## 0. Portée et conventions de lecture
 
@@ -77,20 +77,29 @@ Les helpers `u_endian_read2(buf, offset, is_bigendian)` et `u_endian_read4(...)`
 Pour tout type non plat, le parseur tente récursivement toute séquence `0x5A` dont l'en-tête, la taille et le `block_type` sont plausibles dans la borne du parent, sauf dans un préfixe brut explicitement défini. Les types à payload fixe suivants sont toujours conservés à plat, même si leurs données contiennent un faux en-tête plausible :
 
 ```text
-0x0002  0x1028  0x104f  0x204d  0x260a  0x262f  0x2637
+0x0002  0x1028  0x104f  0x2000  0x2028  0x2029  0x204d  0x260a  0x262f  0x2637
 ```
 
 Cette liste est une règle de sécurité : promouvoir un timestamp, un gain ou un pointeur contenant fortuitement `0x5A` en faux enfant peut amputer les données ou fausser les relocalisations.
 
-**Préfixe brut de map, changement non publié** : `RAW_PREFIX_PTX_CONTENT_TYPES` définit uniquement `0x1054: 4`. Pour chaque map principale ou imbriquée, ses quatre premiers octets sont conservés comme compteur UInt32 avant toute recherche d'enfant. Une valeur de compteur contenant `0x5A` n'est donc pas interprétée comme un début de bloc. Aucun compteur n'est corrigé automatiquement. Un préfixe tronqué reste brut lors du parsing, puis est refusé par le validateur de playlists. Les autres conteneurs ne reçoivent pas cette règle par inférence. Validation du profil : annexe A (§1.3).
+Des limites locales complètent cette liste. Elles ne réparent pas un compteur incohérent; les validateurs métier restent responsables de son contrôle.
+
+- `RAW_PREFIX_PTX_CONTENT_TYPES` réserve les quatre octets du compteur dans `0x1004/1006/1015/1018/1054/1055/1058/2424/2426/2603/2624/262a/262c/262e/2630/2634`. Ainsi le compteur 90 (`5A 00 00 00`) et l'en-tête du premier enfant ne forment pas un faux bloc.
+- Préfixes du mixeur : 13 octets dans `0x2107/5`, quatre dans `0x2614/1` sous `0x2616` ou `0x2618`. Pour `0x2619/9` sous `0x102d`, protéger le nom préfixé et les 80 octets suivants lorsque `0x4301` suit à cette frontière. Le segment final de 18 octets après `0x4301/1` reste brut. Les identités binaires peuvent contenir plusieurs fois `5A`.
+- Chemins directs plats du mixeur (parent → contenu/type) : `0x1018 → 0x1017/9`, `0x2613 → 0x1038/2`, `0x260f → 0x260b/1`, `0x260d → 0x1029/13 ou 14`, `0x260d → 0x260e/7, 8 ou 9`, `0x2107 → 0x210b/1`. Le contenu d'un état propriétaire ne constitue pas un arbre de blocs de session.
+- Sous `0x2603`, le préfixe brut du bus `0x2602/10, 12 ou 14` commençant par 02 mesure `6 + longueur_nom + 40 + 2K` octets (K UInt32 après le nom) si un en-tête `5A` de contenu `0x2601` commence exactement à cette frontière (§10.15).
+- Sous `0x1052` de type 3, `0x1053` de type 1 et `0x1057` de type 3 ou 4, réserver `4 + name_len + 4` octets si le nom et le compteur tiennent dans le payload. Les événements suivants restent de vrais enfants.
+- `0x2628` est **plat** sous une définition Audio `0x2629` (types 2, 4 et 5) ou vidéo `0x262d` (types 4 et 5) ou MIDI `0x2633` (types 2 et 5). Sous `0x262b`, un groupe `0x5000` ou `0x5001` protège son nom, ses dix octets d'attributs, la durée de largeur sélectionnée et les huit octets suivants. Le véritable enfant `0x2523` est conservé. Après `0x2526` de type 2 dans `0x2523` de type 9, une queue de 65 octets reste brute; après `0x2628` dans `0x262b` de type 1, idem pour le trailer de 9 octets. Les entrées directes `0x2423/4` et `0x2425/2` sous `0x2424` et `0x2426` sont plates.
+- Dans un conteneur `0x2030/5` dont le premier enfant à +4 annonce `0x2077`, réserver le compteur. Pour un point `0x2077/0x12`, protéger le préfixe de `26 + name_len` octets. Si le profil de commentaire est reconnu, les deux plages brutes incluant commentaire et UUID sont délimitées par les signatures et longueurs vérifiées de `0x2506` et `0x4826` (§8.3).
+- Les graphes `0x103a/1` sous `0x1004` ou `0x1006` et les entrées `0x0f3c/1` sous `0x0f3d` restent plats. Un octet `5A` dans un libellé ou un parent ne commence pas un enfant.
 
 ### 1.4 Métadonnées temporelles et `TimecodeEngine`
 
-**État : intégré et publié en1.6.1, validation finale de cette passe terminée.** Cette section décrit le code courant, pas seulement la release antérieure1.6.0.
+La conversion des 19 cadences a été publiée en 1.6.1. La gestion explicite de l’origine (§1.4.1) est une extension distincte depuis la v1.7.0.
 
 - `0x1028` : exactement une racine est requise. Son premier segment brut doit mesurer au moins 6 octets; la fréquence d'échantillonnage est le UInt32 à `+2` et doit être positive.
 - `0x204d` : exactement une racine est requise; son premier segment brut doit mesurer **au moins 44 octets**. La cadence exacte est le **UInt32 little-endian à `+40`**, exposé dans `session.frame_rate_enum`. Le premier octet à `+0` représente une famille ambiguë et n'est ni la source de cadence ni un fallback.
-- Le payload reste plat et intégralement conservé. Les longueurs natives 67/68 octets ne sont pas une contrainte générale. Le champ observé à `+48`, les octets inconnus et la chaîne finale ne sont pas interprétés ou réécrits. Aucune méthode de changement de cadence PTX n'est ajoutée.
+- Le payload reste plat et intégralement conservé. Les longueurs natives 67/68 octets ne sont pas une contrainte générale. Le champ observé à `+48`, les octets inconnus et la chaîne finale ne déterminent pas la cadence et ne sont jamais réécrits. Aucune méthode de changement de cadence PTX n'est ajoutée.
 - Une valeur UInt32 inconnue peut être chargée et sauvegardée sans conversion. Elle n'est ni tronquée à un octet ni remplacée par sa famille; toute méthode demandant un calcul temporel la rejette.
 
 | Enum exact | Cadence réelle (images/s) | Nominal `N` | Drop Frame / numéros omis `D` |
@@ -134,6 +143,14 @@ Les conversions utilisent des produits/quotients entiers et un arrondi demi-sup�
 
 Cette extension de lecture/conversion **n'élargit pas** les profils de création/import stricts 48 kHz / 23.976 du builder, des groupes vides et de l'import natif. Une session 47.952 lue depuis son enum exact `0x0F` ne peut plus se faire passer pour `0x09` grâce à son premier octet. Preuves et limites de validation : annexe A (§1.4).
 
+### 1.4.1 Origine de session (Session Start)
+
+`get_session_start()` lit un unique `0x204d/5` à segment brut unique de 67 ou 68 octets. Les champs réservés `[4:9]` et `[13:17]` sont nuls. Les deux **UInt32 LE à +9 et +44** sont le même nombre d’images. Une divergence interdit lecture et modification de l’origine. Ne pas confondre les deux libellés de durée avec cette origine : longueur UInt32 à +25 (=11), texte à +29, cadence exacte à +40, deuxième origine à +44, champ secondaire préservé à +48, longueur à +52, texte de 11 ou 12 octets à +56. Structure des textes : `HH:MM:SS:FF` ou `HH:MM:SS;FF`, éventuellement trois chiffres finaux pour le second. Leurs valeurs ne sont pas utilisées dans le calcul.
+
+Résultat : `frames` (entier), `timecode` (position formatée directement en images), `fps` (nominal entier). Les cadences ND nominales 24/25/30 incluent 23,976 et 29,97 ND. En DF ou à nominal supérieur, seul le zéro commun aux horloges est lu et peut être réappliqué à l’identique.
+
+`set_session_start(timecode=None, frames=None)` exige exactement un argument : quatre composantes décimales ASCII séparées par `:` et valides pour la cadence, ou un entier non booléen dans `0..0xffffffff`. Le retour est le nombre d’images. Préparer ensemble les deux copies uniquement si la valeur change; aucune réécriture des libellés, des timestamps de médias, des positions en échantillons ni des cartes musicales. Aucun décalage implicite des retours audio, groupes et marqueurs. Le lecteur vidéo (§4.4) additionne explicitement cette origine.
+
 ## 2. Pointeurs, relocalisation et sauvegarde
 
 ### 2.1 Bloc spécial `0x0001`
@@ -152,30 +169,31 @@ Le bloc doit mesurer exactement 11 octets, rester le premier bloc et pointer ver
 
 `0x0002` est une racine plate, unique, finale et terminée exactement à la fin du fichier. Ses segments `bytes`/`bytearray` sont concaténés sans perte.
 
-Un enregistrement standard mesure 15 octets :
+La table native est une **suite structurée de groupes**. Tous les nombres de cette table sont little-endian. Le premier UInt32 est le nombre de groupes. Pour chacun, sans alignement supplémentaire :
 
-```text
-00 00 00 01 04 00 01 00 | cible UInt32 | 00 00 00
-```
+| Champ | Encodage |
+|---|---|
+| Profondeur D | UInt32 positif; 1 pour le premier groupe |
+| Chemin | D × 11 octets : `<HIBI` = contenu UInt16, parent UInt32, sélecteur UInt8 (0 ou 1), ordinal UInt32 |
+| Nombre R d'enregistrements | UInt32, éventuellement zéro; indépendant de D |
+| R enregistrements | `01`, largeur UInt16 = 4N, nombre N UInt16 positif, N cibles UInt32 absolues, **six** zéros |
 
-- Le préfixe de huit octets et le suffixe nul de trois octets sont exacts.
-- Les enregistrements consécutifs forment une série. Les deux octets immédiatement avant la série contiennent son nombre d'enregistrements en UInt16 big-endian.
-- Le compteur doit être présent et exactement égal à la longueur de la série.
-- Chaque cible standard doit être l'`original_offset` d'un bloc réellement parsé.
-- Les octets entre les séries sont des métadonnées indépendantes et sont toujours conservés.
-- Ces métadonnées peuvent contenir d'autres offsets absolus. Lors de la sauvegarde, le code examine chaque alignement possible de quatre octets hors des enregistrements standards et ne remplace que les valeurs présentes dans la table `ancien_offset → nouvel_offset`. À l'intérieur d'un enregistrement, seul le champ à `+8` est admissible.
-- Deux patchs de quatre octets ne peuvent pas se chevaucher.
+Le premier parent de chaque chemin est `0xffffffff`, jamais les suivants. Le décompte doit épuiser exactement le payload. **Toutes** les cibles sont des offsets de blocs, y compris les membres d'un vecteur. Un parent secondaire n'est déplacé que si sa valeur appartient au mapping des blocs; une référence parent non résolue n'est pas inventée. Une référence parent supprimée mais encore utilisée est bloquante.
 
-Lorsqu'un bloc est supprimé, tous ses offsets et ceux de ses descendants sont placés dans `_removed_offsets`. La purge générique retire uniquement les 15 octets de chaque enregistrement standard correspondant et décrémente le compteur UInt16 BE de sa série; elle ne supprime jamais les métadonnées voisines. `delete_tracks()` possède une exception strictement profilée documentée en §4.1.2 : trois groupes de métadonnées de piste, observés natifs, sont retirés comme unités complètes avec leurs records standards incorporés. Aucune autre métadonnée voisine n'est supprimée par inférence.
+Un scalaire (N = 1) tient sur 15 octets : `01 04 00 01 00 | cible à +5 | 00 00 00 00 00 00`. L'ancienne signature commençait **trois octets trop tôt** : elle absorbait la fin du compteur ou du padding précédent. Le pseudo-compteur UInt16 BE fonctionnait par coïncidence pour de petites séries. Il ne décrit pas les séries natives de 256 entrées ou plus. Pour un ajout, trouver une seule occurrence de l'adresse d'ancrage parmi toutes les cibles, dans un groupe exclusivement scalaire; insérer en fin de ce groupe et incrémenter R. Les créations non indexées restent non indexées.
+
+`_PointerTable` reconnaît l'en-tête natif par la première profondeur ou la signature du chemin initial `03 00 ff ff ff ff` à +8. Une structure reconnue mais invalide ne repasse jamais par un scan permissif. Le chemin de compatibilité des **enregistrements isolés sans cet en-tête** conserve son propre découpage historique (préfixe `00 00 00 01 04 00 01 00`, cible +8, trois zéros, compteur UInt16 BE avant la série). Cette compatibilité ne permet pas de supprimer des pistes.
+
+**Collision historique.** Une ancienne recherche glissante d'offsets pouvait confondre la jonction profondeur/type à +6 avec `0x30000`, ou la jonction padding/profondeur avec `0x20000` ou `0x30000`. Le diagnostic tolère uniquement le profil où le début du premier chemin reste reconnaissable, les deux octets altérés de chaque padding concerné reproduisent ceux de +6 et les mots déplacés correspondent à de véritables offsets. Le reste doit être valide. Seule une copie strictement inchangée est alors sauvegardable, même pour une modification à taille fixe. Aucune réparation automatique.
 
 ### 2.3 Pipeline de `save()`
 
 La sauvegarde est transactionnelle en mémoire et atomique sur disque :
 
-1. Sérialiser virtuellement toutes les racines pour produire la table globale des anciens et nouveaux offsets.
+1. Sérialiser virtuellement les racines et construire une correspondance unique des anciens offsets positifs vers les nouveaux.
 2. Revalider `0x0001`, l'unique `0x0002` final, son format plat, ses compteurs et les métadonnées temporelles.
-3. Capturer l'identité des records et, pour une suppression de pistes vérifiée, les groupes de métadonnées natifs à retirer.
-4. Relocaliser les pointeurs standards et secondaires de `0x0002`, mettre à jour les compteurs/mirroirs de suppression de pistes, puis purger les records et groupes capturés.
+3. Lire les identités **avant** relocalisation. Les blocs supprimés et leurs descendants sont connus par `_removed_offsets` et `_removed_block_types`. Une adresse ancienne supprimée peut devenir l'adresse nouvelle d'un autre bloc vivant.
+4. Sans retrait, ne relocaliser que les champs parents et cibles reconnus. Avec retrait, reconstruire les groupes, omettre les scalaires supprimés et ajuster les compteurs en une passe sur les références originales. Seule l'exception de §4.1.2 autorise la réduction d'un vecteur et le retrait de groupes entiers. Revalider les cibles natives sur les nouveaux offsets, sans déplacer de compteur, marqueur ou padding.
 5. Sérialiser de nouveau, calculer l'offset final de `0x0002` et patcher `0x0001`.
 6. Préserver l'en-tête déchiffré, rechiffrer une copie dans un fichier temporaire, rafraîchir tous les `original_offset`, puis remplacer atomiquement la destination.
 7. Après succès, mettre à jour `self.data` avec les octets déchiffrés, vider `_removed_offsets` et les types associés, puis stocker le chemin absolu de sortie dans `file_path`. `save()` retourne `None`.
@@ -190,40 +208,62 @@ Les `block_type` ci-dessous sont ceux observés dans les sessions de référence
 |---|---:|---|
 | spécial `0x0001` | `0x01` | Pointeur initial vers `0x0002`; aucun `content_type` physique. |
 | `0x0002` | `0x02` | Table finale des pointeurs. |
+| `0x0f3d` → `0x0f3c` | `1` → `1` | Entrées de volumes enregistrés (§5.4). |
 | `0x1004` | `0x03` | Racine des liens/noms de fichiers physiques. |
+| `0x1006` → `0x1005` | liste → entrée | Catalogue des médias vidéo, distinct des régions. |
+| `0x1015` → `0x1014` | `1/2` → `6/8` | Descripteurs Audio, profils compact ou long. |
+| `0x1018` → `0x1017` | compteur → `9` | Catalogue des plugins, indexé par `0x2615`. |
 | `0x1028` | `0x0a` | Fréquence d'échantillonnage. |
-| `0x103a` | `0x01` | Entrée de nom ou chemin sous `0x1004`. |
-| `0x104f` | `0x0a` | Payload fixe d'un événement audio ou fondu. |
-| `0x1050` | `0x03` | Conteneur d'événement de timeline. |
+| `0x1029` | `13/14` | État d'une sortie ou d'un Send; Send occupé de type 14 en §10.14. |
+| `0x1038` | `2` | Enveloppe de l'état d'un plugin sous `0x2613`. |
+| `0x103a` | `0x01` | Graphe des noms et parents du catalogue audio ou vidéo. |
+| `0x104f` | `0x0a` | Événement Audio, groupe, fondu, MIDI ou vidéo selon son propriétaire. |
+| `0x1050` | `0x02` / `0x03` | Conteneur d'événement de timeline. |
 | `0x1052` | `0x03` | Playlist visible ou cachée. |
-| `0x1054` | `0x02` | Map comptée de playlists. |
-| `0x2030` | `0x05` | Conteneur générique; une disposition précise représente la règle des marqueurs. |
-| `0x204d` | `0x05` | Enum de cadence d'image. |
-| `0x2077` | `0x12` | Définition d'un marqueur. |
+| `0x1054` | `1/2` | Map comptée de playlists Audio. |
+| `0x1055` → `0x1053` → `0x1051` | `1` → `1` → `1` | Playlists vidéo, placements et enfant `0x104f/10` (§4.4). |
+| `0x1058` → `0x1057` → `0x1056` | `1` → `3/4` → `1` | Playlists MIDI, placements et enfant `0x104f/10` (§4.3). |
+| `0x2000` | `1` | Flux MIDI brut de séquences `MdChun`, pas de sous-blocs PTX. |
+| `0x2028` | `0x03` | Carte de tempo, racine et copie dans `0x2718`. |
+| `0x2029` | `0x01` | Mesures et index des changements, racine et copie dans `0x2719`. |
+| `0x2030` | `0x04` / `0x05` | Conteneur générique; une disposition précise représente la règle des marqueurs. |
+| `0x204d` | `0x05` | Cadence exacte et deux copies de l’origine (§1.4). |
+| `0x2077` | `0x0e` / `0x12` | Définition d'un marqueur. |
+| `0x2107` → `0x210b` | `5` → `1` | Noms actuels et identités de pistes. |
 | `0x2423` | `0x04` | Entrée d'index de nom de Clip Group. |
 | `0x2424` | `0x01` | Liste comptée des `0x2423`. |
 | `0x2425` | `0x02` | Métadonnée parallèle d'un Clip Group. |
 | `0x2426` | `0x01` | Liste comptée des `0x2425`. |
 | `0x2428` | `0x01` | Timeline cachée des composants d'un Clip Group. |
-| `0x2506` | `0x03` | Sous-bloc du modèle de marqueur créé par l'API. |
+| `0x2506` | `0x03` | Propriété de marqueur; une ou deux à la création. |
+| `0x2519` → `0x251a` | `7/8` → `7/10` | Affichage et deux familles d’identités de pistes. |
+| `0x251b` → `0x251c` | `1` → `2` | Catalogue optionnel des règles de marqueurs. |
 | `0x2523` | `0x09` | Métadonnée observée dans une définition de groupe; conservée, mais non utilisée par le dégroupage. |
 | `0x2602` | `0x0e` | Définition d'un chemin I/O live; seul le chemin mono autonome sélectionné est interprété par le reader de sortie. |
 | `0x2603` | `0x02` | Catalogue compté de chemins I/O live. |
-| `0x260a` | `0x01` | Lane plate de Volume ou de Pan selon son propriétaire; profils distincts en §10. |
-| `0x260d` | `0x05` | État/automation de piste, contenant aussi la sortie principale observée. |
-| `0x260e` | `0x09` | Descripteur de sortie principale; profils bus mono/stéréo stricts (§4.1.3–4.1.8). |
-| `0x2619` | `0x09` | Nom interne de piste. |
+| `0x260a` | `0x01` | Lane plate de Volume, de Pan ou de Send selon son propriétaire; profils distincts en §10. |
+| `0x260b` | `1` | Courbe de paramètre de plugin, valeurs Int32. |
+| `0x260d` | `5/6` | État/automation de piste, contenant aussi la sortie principale observée et, séparément, les Sends. |
+| `0x260e` | `0x09` | Descripteur de destination (distinguer sortie principale et Send); profils bus mono/stéréo stricts (§4.1.3–4.1.8). |
+| `0x260f` | `2` | Descripteur de paramètre et courbe. |
+| `0x2614` | `1` | Table des paramètres de l'Insert. |
+| `0x2619` | `0x09` | Nom interne de piste et identité; le nom peut être périmé. |
 | `0x261b` | `0x0d` | Configuration de slot contenant identité et état de piste. |
-| `0x261c` | `0x04` | Définition de piste et automation. |
-| `0x2628` | `0x04` | Nom et attributs d'un clip ou groupe. |
+| `0x261c` | `3/4` | Slot Audio, configuration et automation. |
+| `0x2627` | `1` | Onze slots d'Inserts : `0x2625`, `0x2616` ou `0x2617`. |
+| `0x2628` | `2/4/5` | Nom et attributs d'une région audio, vidéo, MIDI ou groupe selon son parent. |
 | `0x2629` | `0x0b` | Définition de clip audio. |
 | `0x262a` | `0x01` | Liste globale comptée des clips audio. |
 | `0x262b` | `0x01` | Définition de Clip Group. |
 | `0x262c` | `0x01` | Liste globale comptée des Clip Groups. |
+| `0x262e` → `0x262d` | `1` → `1` | Régions vidéo indexées par les placements (§4.4). |
 | `0x262f` | `0x02` | Géométrie plate de fondu. |
+| `0x2634` → `0x2633` | `1` → `1` | Définitions MIDI : région `0x2628` et ordinal UInt32 de la séquence. |
 | `0x2630` | `0x01` | Liste globale comptée des géométries. |
-| `0x2637` | `0x01` | Dictionnaire plat de records de Clip Gain statiques; enveloppes trois/quatre nœuds préservables dans les extensions non publiées §9.2/§9.5. |
-| `0x4826` | `0x01` | Sous-bloc du modèle de marqueur; deux occurrences. |
+| `0x2637` | `0x01` | Dictionnaire plat de Clip Gain statique et de courbes (§9). |
+| `0x2718` | `0x02` | Conteneur de la carte de tempo imbriquée. |
+| `0x2719` | `0x01` | Conteneur de la carte de mesure imbriquée. |
+| `0x4826` | `0x01` | Deux couleurs de marqueur; seule la première est éditable. |
 | `0x4827` | `0x01` | Sous-bloc du modèle de marqueur. |
 
 ## 4. Pistes et événements de timeline
@@ -234,14 +274,14 @@ La timeline principale est l'unique racine `0x1054`. L'absence de cette racine p
 
 - Le premier segment de `0x1054` commence par le nombre de `0x1052` directs en UInt32 LE.
 - Le premier segment de chaque `0x1052` est `[name_len UInt32][name UTF-8][event_count UInt32]`.
-- Le nom explicite doit être UTF-8 et non vide, sauf le profil anonyme mono en lecture seule détaillé ci-dessous. Le compteur doit toujours égaler le nombre de `0x1050` directement enfants, même pour une playlist sans nom.
+- Le nom explicite doit être UTF-8 et non vide, sauf les profils anonymes en lecture seule détaillés ci-dessous. Le compteur doit toujours égaler le nombre de `0x1050` directement enfants, même pour une playlist sans nom.
 - Les segments bruts et trailers non interprétés conservent leur position.
 
 `get_tracks()` retourne les noms de toutes les playlists de la timeline principale, après validation complète de la map et de tous ses compteurs. Il ne filtre pas les slots masqués par l'interface Pro Tools. Sans racine `0x1054`, il retourne `[]`.
 
 **Basic Folder, observation de lecture** : le profil observé possède deux miroirs `0x251a` sous `0x2519`, de premier octet `0x0b` (Audio : `0x00`), longueur du nom UInt32 à `+2` et nom UTF-8 à `+6`. Ce dossier n'est pas une playlist audio principale `0x1052`; son nom n'est donc pas ajouté aux résultats de `get_tracks()` par simple présence dans le catalogue. Les playlists nommées restent lues depuis la map principale, sans reconstruire leur appartenance au dossier. Nom du dossier, noms/nombre de pistes et placements de clips ne sont pas des constantes du profil. Les données de dossier non interprétées sont préservées; aucune création, modification ou reconstruction de dossier n'est implémentée. L'observation ne valide pas les Routing Folders, l'imbrication ni les folders anonymes. Validation : annexe A (§4.1).
 
-**Playlists anonymes ou mixtes mono, lecture non publiée** : chaque header principal anonyme du profil vérifié est exactement `[0 UInt32][event_count UInt32]`, soit 8 octets. Le nom de la piste est résolu depuis les miroirs indépendants suivants, et non deviné depuis un clip ou un filename. `_validated_audio_playlist_names()` réutilise `_validated_audio_track_identities()`; le wrapper historique `_validated_anonymous_mono_track_names(N)` reste disponible aux autres resolvers mono. Tous les noms, identités, compteurs et ordinaux doivent concorder; les noms déjà écrits doivent égaler byte pour byte le nom UTF-8 attendu. Le nombre de playlists et la valeur de leurs noms sont variables; une simple égalité de nombres ne suffit jamais. Validation : annexe A (§4.1) et paire native de renommage mono, qui matérialise une seule playlist et laisse l'autre anonyme.
+**Playlists anonymes ou mixtes mono, lecture** : chaque header principal anonyme du profil vérifié est exactement `[0 UInt32][event_count UInt32]`, soit 8 octets. Le nom de la piste est résolu depuis les miroirs indépendants suivants, et non deviné depuis un clip ou un filename. `_validated_audio_playlist_names()` réutilise `_validated_audio_track_identities()`; le wrapper historique `_validated_anonymous_mono_track_names(N)` reste disponible aux autres resolvers mono. Tous les noms, identités, compteurs et ordinaux doivent concorder; les noms déjà écrits doivent égaler byte pour byte le nom UTF-8 attendu. Le nombre de playlists et la valeur de leurs noms sont variables; une simple égalité de nombres ne suffit jamais. Validation : annexe A (§4.1) et paire native de renommage mono, qui matérialise une seule playlist et laisse l'autre anonyme.
 
 Chaque racine ci-dessous doit être unique. Les offsets de queue `T` sont relatifs à la fin du nom UTF-8 du record concerné, et non au bloc complet. Les noms sont non vides, sans NUL, UTF-8 strict; les noms de descripteur et identités UI sont uniques.
 
@@ -252,7 +292,11 @@ Chaque racine ci-dessous doit être unique. Les offsets de queue `T` sont relati
 | `0x2519 → 0x251a` | Exactement `2N` miroirs directs. Les items `1..N` et `N+2..2N+1` sont les deux familles; item `N+1` = compteur brut de 4 octets égal à `N`. Chaque premier segment commence par `00 00` (Audio), longueur du nom UInt32 à `+2`, bytes à `+6`, même nom ordonné que `0x1014`/`0x210b`. Queue de 42 octets : six zéros initiaux (profil mono), magic à `T+6`, identité UI à `T+10`, UInt32 à `T+18 = i+1`, magic à `T+28`, même identité à `T+32`. Les champs restants, agrégat initial et flags UI sont préservés, pas normalisés. |
 | `0x2624 → 0x261c → 0x261b → 0x102d → 0x2619` | Préfixe brut de 4 octets, compteur `N`, `N` slots directs. Chaque étape du chemin contient exactement un enfant du type suivant, et chaque slot contient exactement un `0x2619` au total. Dernier segment de `0x2619` : brut de 18 octets, magic à `+4`, identité à `+8`, identique à l'identité UI du même ordinal. Le libellé historique/configuration du premier segment reste opaque. |
 
-Les deux magics de miroir et celui du slot valent `2A 00 00 00`. Les compteurs `0x1054`/`0x1052` sont validés **avant** la résolution par `_validated_main_playlist_records()`. Les sessions entièrement nommées gardent leur chemin historique, sans exiger ce nouveau profil de catalogue. En présence d'un nom manquant, toutes les pistes doivent suivre le profil mono corroboré; un mélange nommé/anonyme cohérent est accepté, pas un nom existant contradictoire. Un header anonyme de longueur différente de 8, une piste stéréo ou non Audio, un folder, un ordinal d'affichage masqué/réordonné, un nom/identifiant/compteur contradictoire ou une structure inconnue provoque une erreur explicite; aucune playlist n'est silencieusement omise par ce resolver.
+Les deux magics de miroir et celui du slot valent `2A 00 00 00`. Les compteurs `0x1054`/`0x1052` sont validés **avant** la résolution par `_validated_main_playlist_records()`. Les sessions entièrement nommées gardent leur chemin historique, sans exiger ce nouveau profil de catalogue. En cas de nom manquant, vérifier les pistes mono comme ci-dessus. Si le nombre de playlists dépasse celui des descripteurs Audio, le profil moderne admet aussi les paires stéréo corroborées de §4.1.9. Retourner alors le nom pour **chaque canal**, sans en déduire un rôle gauche/droite. Toute contradiction ou playlist anonyme de taille différente de 8 octets provoque une erreur explicite.
+
+**Variante antérieure pour la résolution des noms.** Sous `0x1015/1`, tous les descripteurs sont `0x1014/6`. Queue après le nom : mono 30 octets, `00 01 00 00 00`, ordinal de playlist UInt16 à +5 suivi de quatre zéros (lu comme UInt32 puis deux zéros), 42 à +11 et sept derniers octets nuls; stéréo 32 octets, `01 02 00 00 00`, deux ordinaux UInt16 consécutifs à +5 et +7, quatre zéros, 42 à +13 et sept derniers octets `01 00 01 00 00 00 00`. Contrairement au profil moderne (§4.1.9), pas de seconde copie des ordinaux en fin de descripteur.
+
+Les deux familles de `0x251a/7` dans `0x2519/7` et les identités de `0x210b` concordent avec les slots `0x261c/3`, y compris leurs ordinaux redondants (§4.1.9). Les deux octets finaux des queues de 42 octets portent `largeur−1, 0`. Des slots MIDI `0x2620/4` peuvent suivre les slots Audio : les faire correspondre aux noms ordonnés de `0x1058`, aux miroirs marqués `01 00` au lieu de `00 00` et aux identités `0x102d → 0x2619` des slots, sans les compter comme playlists Audio. Un nom de playlist déjà présent doit correspondre exactement. Aucune matérialisation de noms sur ce profil. La suppression compacte de §4.1.2 est un cas distinct : uniquement mono, nommé et vide, sans piste MIDI.
 
 `get_tracks()`, `get_timeline_clips()` et `get_timeline_clip_groups()` demandent explicitement `_validated_main_playlists(allow_anonymous=True)` (ou le même paramètre du validateur d'événements). Les noms sont uniquement ceux des tuples de lecture : headers, octets opaques, événements, catalogues et pointeurs ne changent pas; aucun cache de correspondance. Le défaut `allow_anonymous=False` reste celui des validateurs de mutation : les writers dépendant de la map principale refusent toujours `Track name cannot be empty.`. Le remplissage explicite §4.1.9 est une opération distincte, pas un assouplissement de ces writers. L'API ne lit/construit pas l'AAF et ne convertit pas les médias.
 
@@ -278,7 +322,7 @@ Un pool de pistes nouvellement créé doit être ouvert puis sauvegardé normale
 
 `delete_tracks(track_names)` est une mutation de template, pas un destructeur général de pistes Pro Tools. `track_names` doit être un itérable non vide de `str` uniques, sans NUL, qui désignent des playlists `0x1052` principales existantes. Au moins une piste Audio doit rester. Toutes les playlists principales doivent être vides : un compteur d'événements non nul ou un enfant événement provoque `NotImplementedError` avant toute écriture.
 
-Le profil d'écriture exige une occurrence unique et cohérente de chacun des miroirs suivants. Les noms et compteurs doivent tous correspondre à l'ordre de `0x1054` :
+Le profil historique d'écriture exige une occurrence unique et cohérente de chacun des miroirs suivants. Les noms et compteurs doivent tous correspondre à l'ordre de `0x1054` :
 
 - `0x1054 → 0x1052` : compteur et playlists principales; les playlists supprimées disparaissent.
 - `0x1015 → 0x1014` : compteur, descripteurs de noms et leurs deux ordinaux UInt32; les ordinaux restants deviennent `0..N-1`.
@@ -288,11 +332,23 @@ Le profil d'écriture exige une occurrence unique et cohérente de chacun des mi
 - `0x2624 → 0x261c` : compteur et slots. Les libellés opaques historiques (par exemple `Audio N`) sont conservés sans être des noms visibles requis, mais les deux records d'ordinal du slot (`12` et `24` octets) sont compactés vers `0..N-1`.
 - `0x202b → 0x202a` : les deux listes d'indices UInt16 deviennent exactement `0..N-1` avec leur compteur UInt32.
 
-La table finale `0x0002` possède aussi trois miroirs bruts de cette topologie. Le writer les reconnaît seulement dans leur forme native exacte : (1) la liste de pointeurs des premiers `0x251a`, dont la longueur octet et le compteur BE sont compactés; (2) les entrées de 45 octets des seconds `0x251a`; (3) les entrées de 67 octets des slots `0x261c`. Les deux dernières entrées incorporent chacune un record standard de 15 octets. Elles sont capturées avant relocalisation, leurs records ne sont comptés qu'une fois lors de la purge, et leurs ordinaux restants sont compactés. Les six compteurs `0x251b`, le compteur voisin `0x2716`, le compteur de tête BE et le trailer final `0x261c` observé sont mis à jour suivant le profil. Une ambiguïté de taille, de type, d'ordinal, de compteur, de pointeur ou de recouvrement interrompt la transaction.
+La table finale `0x0002` est groupée (§2.2). Pour N pistes : deux index scalaires primaires (`0x2519` et `0x2624`), chacun avec sa racine puis N cibles; un vecteur de N premières entrées `0x251a` (sélecteur 0); pour chaque ordinal 1..N, un groupe de 45 octets `0x2519 → 0x251a` pointant sur la seconde entrée d'affichage et un de 67 octets `0x2624 → 0x261c → 0x261b → 0x2627` pointant sur la chaîne d'inserts. Vérifier les cinq adresses par piste (deux affichages, slot, propriétaire, chaîne), leur unicité et leur concordance avec les blocs conservés ou supprimés. Les deux groupes d'une piste supprimée disparaissent; le vecteur perd quatre octets, sa largeur et son compte UInt16 LE sont réécrits. Avec les quatre scalaires retirés dans les index `0x1015/1054/2519/2624`, la réduction observée est de `45 + 67 + 4 + 4×15 = 176` octets par piste. Compacter les ordinaux survivants, mettre à jour l'ordinal N des six chemins vers `0x251b` et du chemin vers `0x2716`, ainsi que les compteurs UInt32 LE de groupes et d'enregistrements. Les six chemins décrivent des réglages, **pas** un maximum de pistes.
 
-Ce chemin a été validé dans Pro Tools sur des suppressions simple en première/milieu/dernière position, doubles adjacentes et non adjacentes, aux extrémités, et triple. Il ne prend pas en charge une piste peuplée (clips, fades, groupes, automation ou tout autre événement), ni MIDI, vidéo, routing, inserts, sends, playlists alternatives ou layouts de miroirs non observés.
+Ce chemin historique a été validé dans Pro Tools sur des suppressions simple en première/milieu/dernière position, doubles adjacentes et non adjacentes, aux extrémités, et triple. Il ne prend pas en charge une piste peuplée (clips, fades, groupes, automation ou tout autre événement), ni MIDI, vidéo, routing, inserts, sends, playlists alternatives ou layouts de miroirs non observés.
 
-### 4.1.3 Lecture de sortie bus (`get_track_outputs`, non publié)
+**Variante compacte de suppression, vérification binaire.** Un `0x2519/7` ou `0x1015/1` déclenche le contrôle de la famille complète, jamais un remplacement isolé de la taille. Mêmes conditions de vacuité, de visibilité initiale (ordinaux `1..N`) et de conservation d’au moins une piste. Exiger `0x1054/1`, `0x1015/1`, uniquement des `0x1014/6` mono nommés, aucun slot MIDI et concordance des identités avec `0x210b`, les deux séries `0x251a/7` et les slots `0x261c/3`. Les états opaques ne sont pas synthétisés.
+
+| Structure | Spécificité compacte |
+|---|---|
+| Descripteur | Queue de 30 octets après le nom. Réécrire seulement l’ordinal de canal UInt16 à +5, aucune seconde copie à +30. |
+| Agrégat `0x2519/7` | `01 00 00 00 03 00` à +10; compteur UInt32 à +16, premier nom à +22 (respectivement +14 et +20 sur le long). Chaque record correspond à l’entrée d’affichage sans ses deux premiers octets : nom préfixé et 19 octets jusqu’à l’ordinal inclus. Quatre zéros entre records, pas après le dernier; conserver les deux octets finaux. |
+| État `0x2589` | ID UInt16 puis `01 00 3D 00` ou `01 00 61 00`. Tous les octets suivant l’ID doivent être identiques entre états avant compactage. |
+| Slot `0x261c/3` | `0x261b`, brut 12, `0x200b`, brut 22. Même ordinal UInt32 à +0 et UInt16 à +6 du brut de 12, puis UInt32 à +17 du dernier brut (−5 de la fin). Dernier brut : +4 vaut 0 ou 2, reste des 17 premiers octets nul; +21 vaut 1. Vérifier aussi les slots retirés. |
+| Table `0x0002` | Aucun `0x251b` dans cette variante. Un seul chemin compteur vers l’unique `0x2716` direct, avec adresse et scalaire vérifiés. Le contrôle des cinq adresses par piste et le compactage des listes restent obligatoires. |
+
+Sur erreur de préparation, restaurer l’arbre et les métadonnées de suppression. La validation finale de la table intervient lors du `save()`. Preuves compactes : sous-ensembles synthétiques et suppression après vidage de copies de deux sessions, pas d’ouverture dans Pro Tools. Les originaux peuplés sont refusés.
+
+### 4.1.3 Lecture de sortie bus (`get_track_outputs`)
 
 Le contrat est `[(track_name, [output_name]), ...]`, dans l'ordre des playlists principales. Ce profil expose une seule sortie principale par piste, avec une liste pour ne pas imposer une future représentation incompatible. Le bus peut être mono ou stéréo autonome (§4.1.6), mais la piste Audio reste mono. En l'absence de playlist principale (ou avec zéro piste), retourne `[]` après validation de la map. Sinon, toutes les pistes doivent correspondre au profil d'identités Audio mono corroboré de §4.1 : `_validated_main_playlists(allow_anonymous=True)` puis `_validated_anonymous_mono_track_names(N)`, avec égalité des noms ordonnés. Cela accepte les playlists entièrement nommées et les formes mono anonymes ou mixtes cohérentes de §4.1; cela n'étend pas aux pistes stéréo, folders ou ordinaux UI masqués/réordonnés. Aucune liste partielle n'est retournée en cas de refus.
 
@@ -331,7 +387,7 @@ L'identité sélectionnée doit être unique parmi les records mono reconnus par
 
 Les modifications que Pro Tools apporte à ses états UI, identités opaques ou références de dossier lors d'une sauvegarde ne définissent pas une règle de routing générale. Le lecteur n'écrit rien; les profils d'écriture et de largeur de bus sont spécifiés séparément ci-dessous.
 
-### 4.1.4 Réaffectation à un bus mono déjà utilisé (`set_track_output`, non publié)
+### 4.1.4 Réaffectation à un bus mono déjà utilisé (`set_track_output`)
 
 **Statut : branches vers un bus déjà affecté et vers un bus calibré (§4.1.5) validées dans Pro Tools.** Ce writer n'est pas le writer général du contributeur. Signature : `set_track_output(track_name, output_name)`. Retourne `1` si l'unique descripteur principal cible est modifié, `0` si l'affectation est déjà identique. Aucune sauvegarde implicite; appeler `save()` séparément. Il ne crée pas de bus, de record de catalogue, de bloc ou de pointeur supplémentaire.
 
@@ -354,7 +410,7 @@ Le bloc cible, son type, son `original_offset`, les autres descripteurs, catalog
 
 La branche de réutilisation est validée dans Pro Tools; elle ne suffit pas à justifier un code pour un bus inutilisé. La calibration exige les conditions de §4.1.5. Les maps anonymes/cachées/réordonnées et le routing matériel/multi-sorties/Sends restent hors profil.
 
-### 4.1.5 Bus mono non affecté : calibration corroborée (non publié)
+### 4.1.5 Bus mono non affecté : calibration corroborée
 
 **Statut : extension locale de `set_track_output()`, sortie vers le bus inutilisé et retour au bus long validés dans Pro Tools.** Cette branche s'applique uniquement si aucun descripteur principal actuel n'emploie déjà le nom cible. Les validations communes de §4.1.3/§4.1.4 ont d'abord validé toutes les affectations existantes et la map principale nommée.
 
@@ -371,7 +427,7 @@ Les ports, IDs opaques, timestamps et références de dossier restent préservé
 
 Cette branche est validée pour le profil décrit. Elle ne constitue pas un moteur I/O général : les paths non reconnus, Sends, matériel, catalogues factory et maps anonymes ne deviennent pas écrits par cette calibration.
 
-### 4.1.6 Piste Audio mono vers bus stéréo autonome (non publié)
+### 4.1.6 Piste Audio mono vers bus stéréo autonome
 
 **Statut : comparaison native, tests API et ouverture/sauvegarde/réouverture manuelle validés.** Il s'agit de la largeur du bus, pas d'une piste Audio stéréo. Les identités de piste restent soumises au profil mono corroboré de §4.1.3. `_validated_bus_track_outputs()` et `_validated_bus_path_identity()` ne classifient ni tous les layouts multicanaux, ni les sous-chemins, ni les sorties matérielles.
 
@@ -406,7 +462,7 @@ Une affectation strictement identique retourne `0` sans modification du pan. Le 
 
 La sortie de ce profil a été ouverte, sauvegardée et rouverte dans Pro Tools. Aucun retrait de pan ni autre transition n'est inféré de cette seule activation; appliquer les validations distinctes ci-dessous.
 
-### 4.1.7 Retour bus stéréo vers bus mono, pan centré statique (non publié)
+### 4.1.7 Retour bus stéréo vers bus mono, pan centré statique
 
 **Statut : comparaison native, tests API et ouverture/sauvegarde/réouverture Pro Tools validés.** La piste Audio reste mono. Les validations communes de §4.1.3 à §4.1.6, playlists nommées et code cible réutilisé/calibré restent obligatoires. La transition vers un autre bus stéréo est traitée séparément en §4.1.8, sans retrait du pan.
 
@@ -414,7 +470,7 @@ La sortie de ce profil a été ouverte, sauvegardée et rouverte dans Pro Tools.
 
 Le writer résout les deux conteneurs exactement au chemin principal déjà validé. Il exige deux `0x260c` directs/type `0x02`, et exactement deux descendants de ce type dans tout le slot. Le premier doit avoir **exactement trois items** : segment brut `01`, enfant `0x260a`/type `0x01` avec un seul payload brut égal aux 30 octets de `_BUS_CENTER_PAN` (§4.1.6), puis segment brut de 13 zéros. Le second doit être un seul segment de 14 zéros. Une autre valeur de pan, un autre timestamp, des flags différents, de l'automation, un enfant/segment supplémentaire ou un état opaque sont refusés; aucune donnée de pan arbitraire n'est effacée.
 
-Si la lane possède un `original_offset` existant non nul, il faut une unique racine `0x0002`. `_raw_0002_payload()` et `_validate_0002_record_layout()` valident son payload actuel; ce profil exige également des records standards non vides (un payload sans records ne prouve pas l'absence de références). Puis leurs pointeurs UInt32 LE sont examinés : **toute référence à cet offset est refusée**, pas purgée expérimentalement. La validation porte sur les références réelles de la session courante, pas sur un nombre de records issu du corpus. Une lane créée en mémoire à offset 0 n'a pas de référence source à examiner.
+Si la lane a un `original_offset` non nul, il faut une unique racine `0x0002` et une liste de références non vide. Sur une table native éditable (§2.2), vérifier **toutes** les cibles (scalaires et vecteurs) ainsi que les parents; sur le profil isolé, les pointeurs standards validés. Toute référence à l'offset retiré entraîne un refus. Une lane créée en mémoire à offset 0 n'a pas de référence source à examiner.
 
 Avant toute mutation, préparer le nouveau descripteur mono, les items vides du pan et des copies des métadonnées de suppression. `_collect_offsets_recursive()` et `_collect_offset_types_recursive()` enregistrent dans ces copies l'offset positif/type `0x260a` de la lane retirée. Puis seulement remplacer le payload de route, les items du premier pan, `_removed_offsets` et `_removed_block_types`. Le bloc parent, son offset et le deuxième pan restent conservés; les autres métadonnées de suppression préexistantes restent intactes. Aucun bus, record de catalogue ou média n'est créé. `save()` utilise ses mécanismes habituels de relocation/purge et réinitialise ces métadonnées après succès.
 
@@ -422,9 +478,9 @@ Une affectation identique retourne toujours `0` sans inspecter/modifier le pan. 
 
 Ce profil de réduction a été validé dans Pro Tools. Les changements opaques d'UI, chemins, timestamps de sauvegarde et identités de clips restent hors de la mutation. Exemples, contrôles de refus et cycles de sauvegarde : annexe A (§4.1.7).
 
-### 4.1.8 Bus stéréo vers autre bus stéréo, pan centré préservé (non publié)
+### 4.1.8 Bus stéréo vers autre bus stéréo, pan centré préservé
 
-**Statut : profil strict validé dans Pro Tools, non publié.** La piste Audio reste mono; il s'agit uniquement d'un changement entre deux bus autonomes stéréo de géométrie §4.1.6. Les exemples et incidents de préparation sont séparés de cette règle en annexe A (§4.1.8).
+**Statut : profil strict validé dans Pro Tools.** La piste Audio reste mono; il s'agit uniquement d'un changement entre deux bus autonomes stéréo de géométrie §4.1.6. Les exemples et incidents de préparation sont séparés de cette règle en annexe A (§4.1.8).
 
 Le nom, l'identité et le code du bus peuvent changer, ainsi que la longueur du payload qui dépend de la longueur UTF-8 du nom. Le trailer stéréo reste celui de §4.1.6. Ordinal de catalogue, ports, code et identité sont des données propres à la session, pas des constantes de cette transition.
 
@@ -434,7 +490,7 @@ Cette validation du pan est partagée avec la réduction Stereo→Mono, **pas se
 
 Le profil est validé dans Pro Tools avec conservation du pan centré et des pointeurs. Le routing matériel/multicanal/Sends, la création de bus, les pistes Audio stéréo et le pan arbitraire restent hors portée. Détails de validation : annexe A (§4.1.8).
 
-### 4.1.9 Matérialisation des noms manquants (`fill_anonymous_playlist_names`, non publié)
+### 4.1.9 Matérialisation des noms manquants (`fill_anonymous_playlist_names`)
 
 Signature sans argument, retour entier : nombre d'en-têtes `0x1052` remplis,
 pas nombre de pistes physiques. Aucun save implicite ni renommage de piste.
@@ -492,26 +548,76 @@ Chaque événement pris en charge contient exactement un `0x104f` brut d'au moin
 | Offset `0x104f` | Taille | Signification |
 |---|---:|---|
 | `+0` | 1 | Mute statique : `0x00` actif, `0x01` muté. |
-| `+2` | 4 | ID ordinal. Pour l'audio, index dans `0x262a`; pour un fondu, index dans `0x2630`. |
-| `+7` | 8 | Timestamp absolu en échantillons, UInt64 LE. |
-| `+15` | 1 | Type : `0x03` audio/macro, `0x01` fondu. |
+| `+2` | 4 | Ordinal dans `0x262a` (audio), `0x262c` (groupe) ou `0x2630` (fondu). |
+| `+7` | 8 | Ancre UInt64 LE, en échantillons ou marquée comme position musicale. |
+| `+15` | 1 | Indice historique `03` audio/macro ou `01` fondu. Ne suffit pas à classer un événement. |
 | `+33` | 1 | Liaison native utilisée par le fondu et le fragment droit d'un crossfade. |
 
 Le payload secondaire brut direct de `0x1050` distingue les namespaces :
 
 | Type | `block_type` du `0x104f` créé | Queue secondaire |
 |---|---:|---|
-| Placement audio | observé/recopié; `0x0a` dans le builder audio | `00 01 01`, ou la variante observée `01 01 01` lorsque `0x104f[15] == 0x03` |
+| Placement audio | observé/recopié; `0x0a` dans le builder audio | `00 01 01` ; ancien profil `00 01` en lecture |
 | Macro Clip Group | observé/recopié | `00 00 01` |
 | Fondu | `0x0a` | `01 01 01` |
 
+**Priorité de classification.** Pour `+15 ∈ {01,03}`, si `0x1050` a exactement deux items, un `0x104f/10` de 35 octets puis la queue brute dont la taille égale le type 2 ou 3, la queue `01 01 [01]` identifie un fondu même avec `+15=03`. `00 01 [01]` n'est pas un fondu, même avec `+15=01`. Ce dernier cas et le format à deux octets restent hors édition audio. Hors de cette enveloppe, conserver la règle historique : `01` est un fondu, `03` avec queue `00 01 01` ou `01 01 01` est audio. Exception en lecture dans l'enveloppe type 3/10 : `+15..19 = 03 FE FF 01 00` et queue `00 01 01` désignent une macro, pas une référence audio. Un `0x104f` long avec `01 5A` à +19 (boucle) n'autorise pas un montage ordinaire : la durée lue reste celle de la définition, pas un rendu des répétitions.
+
+**Horloge.** Quand `raw >> 62 == 1`, soustraire `2^62 + 10^12` puis convertir les ticks selon §10.13 avant toute soustraction d'un déplacement Sync Point. `_timeline_anchor_samples()` collecte les positions requises et `_samples_at_ticks()` les résout en un parcours. Une position musicale négative ou sans carte ne devient jamais une position en échantillons. Les autres ancres conservent la lecture historique UInt64. Les opérations qui doivent réécrire ou trier des ancres refusent les positions musicales non vérifiées.
+
 Une macro de groupe n'est jamais un clip audio, même si son ID numérique est égal à un ID de `0x262a`. Les événements d'autres types sont préservés mais ne sont pas retournés par `get_timeline_clips()`.
 
-`get_timeline_clip_groups()` est le lecteur public dédié aux macros visibles de la timeline principale. Il valide une unique racine `0x262c` (compteur UInt32 et `0x262b` directs), attribue l'ID de groupe par ordinal zéro-based dans cette liste, puis parcourt les playlists validées de la racine principale `0x1054`. Pour chaque événement `0x104f[15] == 0x03` dont la queue secondaire est exactement `00 00 01`, il lit l'ID UInt32 LE à `+2` et le timestamp UInt64 LE à `+7`; la durée provient du payload `0x2628` de la définition `0x262b` correspondante. Le résultat est trié par `(start_samples, track)` et contient chaque occurrence, y compris les placements répétés d'un même groupe : `group_id`, `group_name`, `track`, `start_samples`, `length_samples`, `end_samples`, `start_timecode`, `length_timecode`, `end_timecode`. Un ID de macro absent de `0x262c` est une incohérence rejetée. Cette méthode est strictement en lecture seule et ne modifie pas le contrat audio de `get_timeline_clips()`.
+`get_timeline_clip_groups()` est le lecteur public dédié aux macros visibles de la timeline principale. Il valide une unique racine `0x262c` (compteur UInt32 et `0x262b` directs), attribue l'ID de groupe par ordinal zéro-based dans cette liste, puis parcourt les playlists validées de la racine principale `0x1054`. Pour chaque macro identifiée ci-dessus, il lit l'ID UInt32 LE à `+2` et l'ancre UInt64 LE à `+7`; la durée provient du payload `0x2628` de la définition `0x262b` correspondante. Le résultat est trié par `(start_samples, track)` et contient chaque occurrence, y compris les placements répétés d'un même groupe : `group_id`, `group_name`, `track`, `start_samples`, `length_samples`, `end_samples`, `start_timecode`, `length_timecode`, `end_timecode`. Un ID de macro absent de `0x262c` est une incohérence rejetée. Cette méthode est strictement en lecture seule et ne modifie pas le contrat audio de `get_timeline_clips()`.
 
-`get_timeline_clips(include_fades=True)` retourne les événements audio et fondus triés par `(start_samples, track)`. La durée audio et le `src_offset` viennent de `0x2628`; la durée et le début d'un fondu viennent de sa géométrie. Les macros de groupes sont exclues. Sans racine `0x262a`, il retourne immédiatement `[]`.
+`get_timeline_clips(include_fades=True, *, include_paths=False)` retourne les événements audio et fondus triés par `(start_samples, track)`. La durée audio et le `src_offset` viennent de `0x2628`; la durée et le début d'un fondu viennent de sa géométrie. Les macros de groupes sont exclues. Sans racine `0x262a`, il retourne immédiatement `[]`. Avec un catalogue audio présent, une map principale explicitement à zéro playlist est admise (catalogue de fondus contrôlé si demandé). L'absence de map reste distincte. Le booléen strict `include_paths` ajoute uniquement sur demande le champ `physical_path` (§5.4).
 
 Avec `include_fades=False`, le lecteur retourne uniquement les placements audio et ne valide pas `0x2630`, les géométries `0x262f` ni leurs liaisons aux événements Fade. Ce mode sert aux consommateurs qui n'ont besoin que de l'audio dans une session contenant des géométries de fondu encore inconnues; il ne rend pas ces géométries éditables. Le paramètre doit être un booléen.
+
+### 4.3 Playlists, régions et notes MIDI
+
+`get_midi_tracks()` énumère les noms de playlists principales, y compris pistes Instrument et pistes vides. `get_timeline_midi_clips()` rend les placements en ordre de playlist puis d'événement, y compris répétitions et régions sans notes. Aucune recherche de signature dans le fichier, aucun mélange avec les listes Audio. Sans map : listes vides. Chaque racine utilisée est unique, de type 1, little-endian.
+
+- `0x1058` : compteur UInt32 puis autant de `0x1057/3` ou `/4`. En-tête d'une playlist : longueur en octets UInt32, nom UTF-8, nombre de placements UInt32. Suivent les enfants directs `0x1056/1`. Les réglages `0x2502` et la queue ne portent pas les positions.
+- Chaque `0x1056` contient un seul `0x104f/10` plat de 35 octets : `clip_id` UInt32 à +2, ancre UInt64 à +7, `03 FE FF 00 00 01 00` à +15. Bits hauts `00` : échantillons; `01` : ticks, soustraire `2^62 + 10^12`. Conserver le signe du résultat. Pas d'arrondi ni de multiplication fixe par 40.
+- `0x2634` : compteur UInt32 et `0x2633/1` directs. Le `clip_id` est l'ordinal de cette définition. Son unique enfant `0x2628` contient un nom préfixé comme ci-dessus puis les attributs à A. Les **quatre octets bruts suivant cet enfant** sont le `sequence_id` UInt32, ordinal dans le flux MIDI. Ces deux index ne sont pas interchangeables.
+
+| Profil de région | Géométrie après le nom |
+|---|---|
+| `0x2628/2` | `00 50` (échantillons) ou `00 51` (ticks), sélecteur `20/30/40`, paire de largeurs `00/33/44/55/88`, puis `08`. Décalage signé relatif = UInt40 à A+5 − `10^12`. Durée sur 2/3/4 octets à A+10. Sauter deux références de 0/3/4/5/8 octets. Exiger huit `FF` puis le suffixe commun de 37 octets. |
+| `0x2628/5` | `00 01 30 00 00`, durée UInt24, suffixe commun puis deux zéros et 16 octets opaques. Ticks, décalage nul, **origine des notes 0**. Lecture seule. |
+
+Suffixe commun : `FE FF 00 00 00 00 FF FF 04 00 04 00`, 21 zéros, quatre `FF`. L'unité de la définition doit correspondre au placement.
+
+**Flux** `0x2000` : compteur UInt32 et autant de `MdChun` + version UInt16 1 + taille UInt32 hors en-tête de 12 octets. Au début de chaque contenu : `MdNLB` + version UInt16 3 + taille UInt32 hors en-tête de 11 octets. Les deux tailles sont bornées par leur parent. Les contrôleurs et autres données après cette sous-liste restent opaques jusqu'au prochain chunk. La liste commence par N UInt32 suivi de N enregistrements actifs de 35 octets.
+
+| Offset | Type | Signification |
+|---|---|---|
+| +0 | UInt64 | Position indépendante, retirer le flag `2^62` si ticks puis l'origine (`10^12` sous type 2; 0 sous type 5). |
+| +8 | UInt8 | Hauteur 0..127 |
+| +9 | UInt64 | Durée, retirer uniquement le flag si ticks |
+| +17 / +18 | UInt8 | Vélocité / vélocité de relâchement, 0..127 |
+| +19..34 | 16 octets | Données auxiliaires opaques, conservées |
+
+Les deux horloges d'une note portent le même flag que le placement. Après ces notes : `N UInt32, 11 UInt32, N × 11 octets`, puis `N UInt32, version UInt16, pas UInt32, N × pas octets` jusqu'à la fin exacte de `MdNLB`. Couples version/pas lus : 1/1 et 3/18. Les anciennes valeurs de la table de 11 octets peuvent diverger : ne pas les substituer aux notes actives et ne pas les réécrire.
+
+Chaque résultat contient `track, clip_id, clip_name, sequence_id, timebase, start, length, source_offset, notes`. La `timebase` vaut `samples` ou `ticks` (960 000 par noire) pour toute la ligne. `length` est la durée stockée de la région, pas le dernier Note Off. Les entrées `position, duration, pitch, velocity, release_velocity` décrivent la source, sans recadrage, quantification, calcul d'une durée jouée ou déplacement du premier départ à zéro.
+
+**Édition limitée** : `set_midi_note_pitch(clip_id, note_index, pitch)`, index à partir de zéro. Type 2, table version 1, un seul placement principal, aucune occurrence cachée ni définition réutilisant la séquence. Rejeter un chevauchement de même hauteur dans la séquence. Après contrôle, remplacer seulement +8 dans le record actif, sur copie du payload. Aucun autre octet ne change, aucun `save()` implicite. Vérification binaire réversible (pas de retour Pro Tools de cette méthode). Un changement de durée observé modifie aussi la zone auxiliaire : la durée, les vélocités et l'insertion de notes ne sont pas éditées.
+
+### 4.4 Placements vidéo (lecture seule)
+
+`get_video_clips()` lit la seule racine principale `0x1055/1`. Son compteur UInt32 est suivi de playlists `0x1053/1` : nom UTF-8 préfixé UInt32, nombre UInt32, puis autant d’événements `0x1051/1`. Chacun contient un seul `0x104f/10` de 35 octets. L’ordinal UInt32 à +2 vise la **région vidéo**; le UInt56 LE à +7 représente la position en images, sans inclure la signature `10 03` à +14. Plusieurs événements par playlist sont possibles. Absence de placement : `[]`.
+
+Le dictionnaire `0x262e/1` est compté par UInt32. Chaque `0x262d/1` contient un `0x2628/4` plat et cinq octets opaques. Après le nom, à `A` : octet 0 ou 1, puis trois octets codant les largeurs, et un nombre `P` de `FF` (0 ou 8) à +4. Le quartet bas de +1 vaut 2, celui de +2 vaut 0. À +5 se suivent quatre entiers non signés LE, de largeur 0..8 :
+
+1. décalage dans le média : quartet haut de +1;
+2. durée positive : quartet haut de +2 (largeur non nulle);
+3. début source : quartet haut de +3, `None` si absent;
+4. champ non exposé : quartet bas de +3.
+
+Après les champs : `P` octets `FF`, puis `FE FF 00 00 00 00 FF FF 04 00 04 00`, 21 zéros, quatre `FF` et deux zéros. Ne pas réutiliser le décodeur de Sync Point Audio.
+
+Une ligne par occurrence, tri stable par `position_frames`. Clés : `track`, `source_index` (ordinal dans `0x262e`, **pas** dans `0x1006`), `clip_name`, `physical_filename`, `name`, `position_frames`, `source_offset_frames`, `length_frames`, `source_start_frames`, `timecode`. Calcul du TC : origine de §1.4.1 + position en images, sans conversion intermédiaire en échantillons. Pour l’affichage uniquement, chercher le nom sans extension dans le catalogue vidéo, en retirant au besoin des suffixes numériques terminaux `-NN`. Un seul candidat au premier nom trouvé donne `physical_filename`; sinon `None`. `name` privilégie ce candidat, puis le nom de région. Ce rapprochement n’établit pas un lien de média utilisable en écriture.
 
 ## 5. Dictionnaires de clips et résolution des fichiers physiques
 
@@ -536,14 +642,14 @@ La matrice suivante décrit les sélecteurs historiques sans champ de Sync Point
 | Flags | Type retourné | Offset source | Offset de la longueur |
 |---|---|---|---|
 | `0x0000`, `0x0001` | bit faible `0` : `parent`; bit faible `1` : `virtual` | absent, donc `src_offset = 0` | `A+5` |
-| `0x1001` (non publié) | `virtual` | UInt8 à `A+5` | `A+6` |
+| `0x1001` | `virtual` | UInt8 à `A+5` | `A+6` |
 | `0x2000`, `0x2001` | même règle du bit faible | UInt16 à `A+5` | `A+7` |
 | `0x3000`, `0x3001` | même règle du bit faible | UInt24 à `A+5` | `A+8` |
 | `0x4001` | `virtual` | UInt32 à `A+5` | `A+9` |
 
 Le sélecteur indépendant à `A+2` donne la largeur de la longueur : `0x10` = UInt8, `0x20` = UInt16, `0x30` = UInt24 et `0x40` = UInt32. Cette règle s'applique à toutes les familles ci-dessus. Des sessions de production ont confirmé les variantes parent `0x2000`/`0x3000`, les sélecteurs compacts `0x10`/`0x20`, ainsi que le passage de `0x3001` à `0x4001` sur une source longue.
 
-**Sync Point audio, lecture depuis1.6.3** : seul le préfixe exact `00 30 22 44 08` à `A` est ajouté. Il ne s'agit pas d'un masque générique de bits bas du sélecteur.
+**Sync Point audio, lecture depuis 1.6.3** : le préfixe exact `00 30 22 44 08` à `A` est ajouté. Il ne s'agit pas d'un masque générique de bits bas du sélecteur.
 
 | Champ | Offset | Type |
 |---|---|---|
@@ -557,33 +663,40 @@ Le décodeur exige les champs jusqu'à `A+12`, conserve le flag/type historique 
 
 `get_timeline_clips()` normalise les bornes en mémoire avant d'associer les fades aux bords audio, y compris plusieurs occurrences de la même définition. Aucun champ ni événement PTX n'est réécrit. Les clés publiques, le tri et le résolveur de média restent inchangés. Les octets après la durée restent opaques et préservés; la paire UInt32 observée immédiatement après la durée n'est pas une nouvelle précondition de ce lecteur.
 
-Ce support de lecture n'autorise pas les writers de géométrie/gain : move, duplicate, delete, create_subclip, trims, keep_clip_regions, add_fade et création de groupe audio-backed refusent la cible Sync Point avant mutation. Split/crossfade restent soumis à leurs profils racine stricts existants. `get_relink_write_status()` retourne `supported=False`, code `unsupported_clip_layout`; le writer relink demeure exclu. Le renommage du nom et le mute d'événement préservent les octets de Sync Point et n'impliquent aucun recalcul temporel. Les autres flags/marqueurs sous `0x22` et les sélecteurs `0x12`/`0x32`/`0x42` restent non pris en charge. Les validateurs de fades et de Volume ne sont pas rendus permissifs par cette extension.
+**Extension de lecture, type 5 sous `0x2629` uniquement.** Préfixes `00 00 32 00 00` et `00 00 33 00 00` : aucun offset source, déplacement Sync UInt16 ou UInt24 à `A+5`, suivi d'une durée UInt24 puis de 55 octets exacts : `FE FF 00 00 00 00 FF FF 04 00 04 00`, 21 zéros, quatre `FF`, deux zéros et 16 octets opaques. Même calcul des bornes, y compris si l'ancre est musicale. Aucun élargissement du sélecteur `0x32` sous un type 4.
+
+Ce support de lecture n'autorise pas les writers de géométrie/gain : move, duplicate, delete, create_subclip, trims, keep_clip_regions, add_fade et création de groupe audio-backed refusent la cible Sync Point avant mutation. Split/crossfade restent soumis à leurs profils racine stricts existants. `get_relink_write_status()` retourne `supported=False`, code `unsupported_clip_layout` (0x22) ou `unverified_clip_layout` (0x32/33); le writer relink demeure exclu. Le renommage du nom et le mute d'événement préservent les octets de Sync Point et n'impliquent aucun recalcul temporel. Les autres flags/marqueurs sous `0x22` et les sélecteurs `0x12`/`0x42` restent non pris en charge. Les validateurs de fades et de Volume ne sont pas rendus permissifs par cette extension.
 
 Pour l'écriture `relink_clip()`, le marqueur suivant le sélecteur est normalement `(high_nibble(flag) | 0x04)`, suivi de `0x08`. Une variante native Pro Tools/RX validée ajoute précisément `flag=0x3000`, sélecteur `0x20`, marqueur `0x44`, constante `0x08` : elle contient donc un offset source UInt24, une longueur UInt16 et la référence incorporée UInt32 à `A+5+3+2`. Sur le corpus validé, cette référence vaut la référence `0x2106` du média physique plus l'offset source. Le writer conserve cette géométrie et recalcule la référence incorporée avec la même équation pour le nouveau média.
 
-Les trois premiers octets doivent être distingués sans ambiguïté : `01 30 40` signifie flag UInt16 `0x3001`, puis sélecteur de longueur UInt32 `0x40`; `01 40 30` signifie le véritable flag UInt16 `0x4001`, puis sélecteur de longueur UInt24 `0x30`. Tout autre flag audio — notamment `0x1000` et `0x4000`, non vérifiés dans le corpus natif local — ou sélecteur est rejeté, sauf le profil Sync Point exact décrit ci-dessus. La prise en charge d'une longueur UInt8 est indépendante de celle de l'offset source UInt8, ajouté uniquement pour `0x1001`. La valeur maximale d'un champ UInt8 est `255`, celle d'un UInt16 `65 535`, celle d'un UInt24 `16 777 215` et celle d'un UInt32 `4 294 967 295`.
+Les trois premiers octets doivent être distingués sans ambiguïté : `01 30 40` signifie flag UInt16 `0x3001`, puis sélecteur de longueur UInt32 `0x40`; `01 40 30` signifie le véritable flag UInt16 `0x4001`, puis sélecteur de longueur UInt24 `0x30`. Tout autre flag audio — notamment `0x1000` et `0x4000`, non vérifiés dans le corpus natif local — ou sélecteur est rejeté, sauf les profils Sync Point exacts décrits ci-dessus. La prise en charge d'une longueur UInt8 est indépendante de celle de l'offset source UInt8, ajouté uniquement pour `0x1001`. La valeur maximale d'un champ UInt8 est `255`, celle d'un UInt16 `65 535`, celle d'un UInt24 `16 777 215` et celle d'un UInt32 `4 294 967 295`.
 
-**Offset compact `0x1001`, non publié** : la largeur UInt8 source déplace la longueur et les champs suivants comme indiqué dans la matrice; leurs valeurs dépendent de la définition et du placement courants, pas d'un trim de taille fixe. Le marqueur observé `0x44` et les autres champs opaques sont préservés, pas normalisés vers un marqueur supposé `0x14`. `get_relink_write_status()` retourne `supported=False`, code `unsupported_clip_layout`; `relink_clip()` refuse ce profil sans mutation ni clone WAV. Le candidat de trim en place §6.7 modifie seulement le profil UInt24-longueur strictement corroboré, sans étendre les writers historiques de sous-clips ou le relink. Exemple natif sample-accurate : annexe A (§5.1); nouveau trim : A.36.
+**Offset compact `0x1001`** : la largeur UInt8 source déplace la longueur et les champs suivants comme indiqué dans la matrice; leurs valeurs dépendent de la définition et du placement courants, pas d'un trim de taille fixe. Le marqueur observé `0x44` et les autres champs opaques sont préservés, pas normalisés vers un marqueur supposé `0x14`. `get_relink_write_status()` retourne `supported=False`, code `unsupported_clip_layout`; `relink_clip()` refuse ce profil sans mutation ni clone WAV. Le trim en place §6.7 modifie seulement le profil UInt24-longueur strictement corroboré, sans étendre les writers historiques de sous-clips ou le relink. Exemple natif sample-accurate : annexe A (§5.1); nouveau trim : A.36.
 
 Le lecteur accepte toute combinaison observée de la matrice ci-dessus. Le writer demeure volontairement plus restreint : il ne produit que les layouts explicitement décrits dans les sections Split et Trimming/sous-clips.
 
 Le parent issu de l'import mono-float utilise l'un des deux profils stricts du builder. Le profil historique `00 00 30 04 00` à partir de `A` porte une durée UInt24 à `A+5` et une référence temporelle UInt32 à `A+8`. Le profil `00 00 40 44 00` porte une durée UInt32 à `A+5` et deux références temporelles UInt32 à `A+9` et `A+13`. `build_audio_session()` sélectionne le profil depuis le template, conserve ses champs opaques et produit un parent à `src_offset=0`, avec un nom explicite ou, par défaut, le stem physique suivi de `.A1`. La durée et la référence BWF doivent tenir respectivement dans la largeur du profil et dans UInt32.
 
-Une définition clonable contient aussi un segment d'identité brut de 48 octets dans `0x2629` :
+Dans le profil clonable, `_validated_2629_fixed_records()` reconstitue les deux enregistrements autour de l'unique enfant direct `0x4403`. Il peut resérialiser des fragments reconnus fortuitement comme blocs :
 
-- Clip ID UInt32 à `+0`.
-- UUID RFC 4122 aux octets `+22..+37`.
-- `create_subclip()` exige exactement une occurrence de ce segment. `split_clip()` parcourt les segments mutables de 48 octets et remplace l'UUID de chacun; les fixtures vérifiées en contiennent exactement un, mais le code du split ne fait pas lui-même ce contrôle d'unicité.
+| Zone | Taille | Champs utilisés |
+|---|---:|---|
+| Après `0x2628`, avant `0x4403` | 48 | Index **physique** UInt32 à +0, sentinelle `FF` à +22, UUID de 16 octets à +23..+38. |
+| Après `0x4403` jusqu'à la fin | 104 | Même index physique UInt32 à +96..+99. |
 
-Dans les profils historiques vérifiés, l'index de Clip Gain signé Int32 se trouve dans les quatre octets commençant à `len(payload_2628) - 6`. L'index alternatif annoncé à -22 avec queue UUID moderne n'est pas validé; aucun fallback de distance par simple validité numérique n'est implémenté. Cet audit n'ajoute pas encore de détecteur structurel sûr de cette queue : ne pas utiliser le writer sur ce profil non vérifié, même si les octets lus à -6 semblent un index plausible.
+Ne pas écrire l'ordinal de définition audio dans l'identité de 48 octets. Plusieurs définitions peuvent partager un seul média. Le placement `0x104f+2`, lui, **indexe la définition**, jamais le média. Sur les sorties de split, de sous-clip et de trim par montant, les deux index média sont conservés et le nouvel UUID commence à +23. Le relink met à jour les deux index. L'égalité des deux champs et la sentinelle sont contrôlées avant ces clonages.
+
+Pour le Clip Gain, le raccourci `len(payload) - 6` n'est valable qu'après avoir prouvé la géométrie du suffixe de 39 octets depuis le début du payload (§9). Aucune recherche de secours à −22 ou dans un UUID moderne.
 
 ### 5.2 Définition de groupe `0x262c → 0x262b → 0x2628`
 
-Le flag vérifié d'un Clip Group est `0x5000`. Sa longueur totale est une valeur 24-bit à `A+10`; les champs observés à `A+13` et `A+17` sont temporels, mais le lecteur public ne les consomme pas. Un groupe est retourné avec `type="group"` et `src_offset=0`.
+Le flag d'un Clip Group entier est `0x5000`. La durée à `A+10` utilise la largeur donnée par `A+2` : `0x10/20/30/40` pour 1/2/3/4 octets LE. Les deux champs temporels UInt32 commencent immédiatement **après** cette durée, et non à un offset constant. Le lecteur récupère la position de chaque occurrence dans l'événement principal, pas dans la définition. Un groupe entier est retourné par `get_clips()` avec `type="group"` et un offset source nul. Voir §4.2 et §11 pour les occurrences et les miroirs de création.
+
+**Découpage en lecture seule** : `0x2628/4` avec `01 50 30 44 08`, 45 octets à partir de `A`. Décalage source = UInt40 à +5 − `10^12`, non négatif, en échantillons. Durée propre du fragment UInt24 à +10. Les UInt32 à +13 et +17 concordent, +21..28 sont huit `FF`, +29..40 valent `FE FF 00 00 00 00 FF FF 04 00 04 00`, le compteur UInt32 à +41 est non nul. La position timeline est **déjà** celle du fragment : ne pas ajouter le décalage. `get_clips()` expose son `src_offset` en timecode. Ni clonage de prototype, ni ajout au pool vide, ni dissolution sous ce flag.
 
 ### 5.3 `physical_filename`
 
-Le layout standard possède un lien physique ordinal exact : le segment brut direct de 104 octets d'un `0x2629` stocke à `+96` un index UInt32 little-endian dans les enfants directs `0x1003` de l'unique catalogue racine `0x1004`. Le premier segment de `0x1004` contient leur compteur UInt32; le premier segment de chaque `0x1003` contient son ordinal one-based. Un corpus de production contient des index bien supérieurs à 255 et confirme que les quatre octets `+96..+99` appartiennent au champ; le writer n'impose donc aucune limite artificielle à 255.
+Le layout standard d’écriture possède un lien physique ordinal exact : le segment brut direct de 104 octets d'un `0x2629` stocke à `+96` un index UInt32 little-endian dans les enfants directs `0x1003` de l'unique catalogue racine `0x1004`. Le premier segment de `0x1004` contient leur compteur UInt32; le premier segment de chaque `0x1003` contient son ordinal one-based. Un corpus de production contient des index bien supérieurs à 255 et confirme que les quatre octets `+96..+99` appartiennent au champ; le writer n'impose donc aucune limite artificielle à 255.
 
 Le riche enfant direct `0x103a` correspondant commence par deux compteurs, le marqueur `0x01`, le nom UTF-8 `Audio Files`, quatre octets opaques, puis un enregistrement ordonné par `0x1003` :
 
@@ -591,9 +704,9 @@ Le riche enfant direct `0x103a` correspondant commence par deux compteurs, le ma
 02 00 00 00 00 | name_len UInt32 | filename UTF-8 | suffixe de 4 octets
 ```
 
-Deux suffixes ont été observés pour les WAV : `45 56 41 57` (`EVAW`) et `00 00 00 00`. Tous les enregistrements d'un même catalogue doivent employer la même variante. Le writer conserve exactement la variante source lorsqu'il insère un nouveau nom et refuse les suffixes inconnus ou mélangés.
+Pour le catalogue strict, deux suffixes ont été observés pour les WAV : `45 56 41 57` (`EVAW`) et `00 00 00 00`. Tous les enregistrements d'un même catalogue doivent employer la même variante. Le writer conserve exactement la variante source lorsqu'il insère un nouveau nom et refuse les suffixes inconnus ou mélangés.
 
-La liste est suivie d'une queue hiérarchique. Elle ne représente pas un chemin de système de fichiers et ses libellés ne doivent jamais servir à construire le chemin du WAV :
+La liste est suivie d'une queue hiérarchique. Elle décrit les références enregistrées dans la session, pas nécessairement un chemin sur le poste actuel. Le writer ne s'en sert jamais pour localiser le WAV :
 
 ```text
 00 FF FF FF FF
@@ -609,9 +722,9 @@ Tous les compteurs hiérarchiques doivent être cohérents avant ajout d'un méd
 
 Les libellés et compteurs de la queue sont des métadonnées PTX opaques, pas des dossiers du poste courant. Le dossier physique conventionnel reste le dossier frère `Audio Files` de la session; `relink_clip()` reçoit les chemins source et destination explicitement et ne les déduit pas de ces libellés internes.
 
-Lorsque cette structure est unique, ses compteurs sont cohérents, son nombre de noms égale le nombre de `0x1003` et le `0x2629` possède exactement un segment de 104 octets, `get_timeline_clips()` retourne directement le nom à l'index `+96`.
+Lorsque cette structure est unique, ses compteurs sont cohérents, son nombre de noms égale le nombre de `0x1003` et le `0x2629` possède les records vérifiés de 48 et 104 octets de part et d’autre de `0x4403`, `get_timeline_clips()` retourne directement le nom à l'index `+96`.
 
-Les layouts non standard restent lisibles par le repli nominal best-effort :
+Avant tout repli nominal, le lecteur essaie aussi le graphe indexé de §5.4 si la liste ordonnée stricte n'est pas disponible. En l'absence de lien exact, le repli nominal reste une estimation :
 
 1. Le dossier frère `Audio Files` est listé pour `.wav`, `.aif` et `.aiff`, trié sans tenir compte de la casse; ses `OSError` sont absorbées.
 2. Les `0x103a` sont aussi parcourus comme texte `mac_roman` afin d'en extraire des candidats audio dédupliqués.
@@ -621,20 +734,32 @@ Les layouts non standard restent lisibles par le repli nominal best-effort :
 
 Le lecteur exact n'interprète pas encore le layout alternatif de 96 octets observé sur une définition de production; cette définition utilise le repli nominal. Le relink décrit en 6.4 exige le layout standard de 104 octets.
 
+### 5.4 Graphes de médias et volumes référencés (lecture seule)
+
+Sous `0x1004` (Audio) ou `0x1006` (vidéo), un `0x103a/1` plat contient un compteur UInt32 puis ce nombre exact de nœuds dans l’ordre des index, à partir de zéro. Chaque nœud : `type UInt8 | parent UInt32 | taille UInt32 | nom UTF-8 | 4 octets opaques`. Nom non vide sans NUL. Type 0 = volume, parent `0xffffffff`; type 1 = dossier; type 2 = fichier. Les parents peuvent se trouver plus loin. Contrôler les bornes, les cycles et les parents de type fichier, même en dehors des branches utilisées.
+
+`_catalog_media_paths()` exige, si le catalogue existe, une racine unique, un compteur et autant d’entrées directes `0x1003` ou `0x1005`. Si cette liste n’est pas vide, un seul graphe doit précéder la première entrée. Un second graphe postérieur n'est pas la source des index. Le nombre de fichiers doit égaler le compteur. Le premier UInt32 de chaque entrée est un index **de nœud** unique, pointant sur un fichier. Reconstruire chaque chemin du volume à la feuille. Ne pas confondre cet index avec l’ordinal de l’entrée dans le catalogue.
+
+Pour `get_timeline_clips(include_paths=True)`, joindre ces composants par `/` uniquement si la définition audio dispose du lien `+96` valide (§5.3). Vérifier la concordance des noms si les deux lectures aboutissent. Pas de lien indexé : `physical_path=None`, même si un nom probable est affiché. Le mode demandé refuse un graphe invalide; par défaut le champ est absent et une erreur du graphe optionnel n’interdit pas le repli historique. Aucun de ces résultats n’autorise une nouvelle géométrie de relink.
+
+`get_referenced_volumes()` lit tous les nœuds de volume des graphes directs et les entrées `0x0f3c/1` de chaque `0x0f3d/1` compté. Une entrée : nom UTF-8 préfixé UInt32, quatre octets opaques, chemin UTF-8 préfixé UInt32, fin exacte. Nom non vide, pas de NUL. Un alias `/Volumes/<nom>` doit correspondre au nom, barre finale facultative. Retour : liste triée et dédoublonnée, l’alias corroboré remplace le nom nu. Pas de recherche de texte libre, d’accès aux médias ou de vérification de montage. Un chemin enregistré ne doit pas être traité comme une autorisation d'accès.
+
 ## 6. Mutations des clips
 
-Toutes les recherches utilisent les noms exacts. Une définition de clip dupliquée par nom ou une cible de piste/placement non unique est rejetée avant mutation.
+Les recherches nominales sont exactes. En cas d’homonymes, les opérations exigeant une définition unique refusent la demande. Les exceptions ciblent une occurrence ou une définition identifiée, ou traitent explicitement les doublons.
 
 ### 6.1 Renommage, mute, déplacement et duplication
 
 - `rename_clip()` remplace uniquement `[name_len][name]` dans l'unique `0x2628` cible, conserve toute la queue binaire, refuse les noms vides/NUL/non UTF-8 et les collisions. Tous les placements de cette définition voient donc le nouveau nom; le retour de succès vaut `1`.
 - `mute_clip()` modifie `0x104f+0` sur tous les placements audio visibles de la définition cible. Les fondus, macros de groupe et timelines cachées ne sont jamais ciblés; le retour est le nombre de placements modifiés.
 - `move_clip()` exige exactement un placement visible et aucune géométrie de fondu associée. Il remplace le UInt64 à `+7`, puis retrie uniquement les slots `0x1050` de la playlist en conservant les segments bruts à leur position; le retour de succès vaut `1`.
+- `move_clip_samples(clip_name, from_samples, to_samples, *, track=None, clip_id=None)` : les deux positions sont des échantillons de **timeline**, entiers non booléens dans `[0, 2^62[`. Un seul placement Audio principal doit correspondre au nom et au début demandés, après filtrage éventuel par nom exact de playlist et ordinal Audio. Le changement reste sur la même playlist et retourne `1`. Les deux déplacements refusent les Sync Points, les fondus attachés, une association de fondu ambiguë à destination ou une playlist dont le tri exigerait des ancres musicales. À position identique, aucun tri. Sinon, tri stable des seuls événements, sans toucher aux autres items.
+- `make_clip_names_unique()` prépare tous les noms avant mutation. Conserver la première occurrence de chaque nom non vide exact dans le catalogue Audio. Pour les suivantes, essayer `-01`, `-02`, etc. avant un suffixe final `.A` ou `.a` suivi de chiffres. Réserver aussi les noms ultérieurs et les noms générés avec `casefold()`. Retour : liste de tuples `(clip_id, ancien_nom, nouveau_nom)`, vide si aucune modification. Ne modifier que le nom du `0x2628` : pas de renommage des fichiers, de changement d’ID ou de réaffectation des placements.
 - `duplicate_clip()` exige exactement un placement de 35 octets, sans fondu associé et avec `+33 == 0`. Il clone le `0x1050`, efface ses offsets, conserve le même ID de définition, applique le nouveau timestamp et le mute demandé, insère chronologiquement l'événement et incrémente le compteur `0x1052`. L'opération est transactionnelle, ne clone aucune géométrie de fondu et retourne l'ID de définition partagé avec la source.
 
 ### 6.2 Split
 
-`split_clip()` est transactionnel et n'accepte que les sources vérifiées `00 00 30 44 00`, `00 00 40 44 00` ou `01 00 30 44 00` aux cinq octets commençant à `A`. La longueur source est un UInt32 à `A+5`. Pour construire le fragment gauche natif, le code recopie les triplets temporels source `A+10..A+12` et `A+14..A+16`, puis leur ajoute respectivement `00` et `FF`.
+`split_clip()` est transactionnel et n'accepte que les sources `00 00 30 44 00`, `00 00 40 44 00` ou `01 00 30 44 00` à `A`. La longueur à `A+5` est un UInt24 pour `0x30`, un UInt32 pour `0x40`. Les deux horodatages UInt32 commencent à `A+8` ou `A+9` respectivement. Le premier octet de l'horodatage **ne fait jamais partie** d'une durée UInt24.
 
 Préconditions supplémentaires :
 
@@ -649,9 +774,9 @@ Préconditions supplémentaires :
 Résultat :
 
 1. Les prochains suffixes numériques disponibles sont calculés à partir du plus grand suffixe `clip-<nombre>` existant; par exemple, `-03`/`-04` suivent `-01`/`-02`.
-2. Le fragment gauche utilise `01 00 30 44 08`, `src_offset=0` et une longueur UInt32 égale à la coupe relative.
+2. Le fragment gauche utilise `01 00 30 44 08`, un offset nul et une longueur UInt24 égale à la coupe relative. Les deux horodatages d'origine sont conservés indépendamment, y compris une éventuelle sentinelle `0xffffffff`.
 3. Le fragment droit utilise le flag `0x3001` et un offset source UInt24 égal à la coupe relative. Sa longueur restante est UInt24 sous le sélecteur `0x30`, ou UInt32 sous le sélecteur `0x40`. Le flag `0x4001` est connu grâce au trim tardif, mais le split ne l'emploie pas : un split au-delà de la limite UInt24 exigerait également un layout de fragment gauche long qui n'a pas encore été observé.
-4. Les deux `0x2629` sont clonés et les segments d'identité mutables de 48 octets reçoivent de nouveaux UUID; ils sont ajoutés en fin des définitions `0x262a` et son compteur augmente de deux.
+4. Les deux définitions conservent le média et l'index de gain de la source, reçoivent des UUID distincts (§5.1), puis sont ajoutées à la fin des définitions `0x262a`. Son compteur augmente de deux. Les horodatages du fragment droit valent tous deux le cut absolu.
 5. L'événement original est muté en fragment gauche afin de conserver son offset et son pointeur `0x0002`. Un nouvel événement droit est inséré immédiatement après; le compteur `0x1052` augmente d'un.
 6. La méthode retourne `(orig_clip_id, left_clip_id, right_clip_id, cut_samples)`.
 
@@ -660,45 +785,36 @@ Résultat :
 `create_subclip()` crée uniquement une définition dans le Clip Bin; il ne crée pas de placement.
 
 - La source est un ID ordinal existant.
-- Un seul `0x2628` et un seul segment d'identité de 48 octets sont requis.
+- La définition respecte la géométrie Audio `0x2629/0x0b → 0x2628/4` du §5.1, avec identité, lien média et suffixe de Clip Gain vérifiés. Le Sync Point compact est exclu.
 - Le nom UTF-8 doit être unique.
 - `src_offset >= 0`, `length > 0` et les deux valeurs tiennent chacune sur UInt32.
 - Seules les combinaisons observées sont produites : offset nul/longueur UInt24; offset UInt24/longueur UInt24 ou UInt32; offset UInt32/longueur UInt24.
 - Un offset nul avec une longueur supérieure à `0xFFFFFF`, ou un offset et une longueur tous deux supérieurs à `0xFFFFFF`, est rejeté faute de référence Pro Tools.
 - `src_offset == 0` produit `0x0001`; un offset UInt24 positif produit `0x3001`; un offset UInt32 supérieur à `0xFFFFFF` produit `0x4001`.
-- Le nouveau Clip ID et un nouvel UUID sont écrits, le bloc est ajouté après le dernier `0x2629`, puis le compteur augmente.
+- L'ordinal suivant devient l'ID du nouveau clip. Le clone reçoit un UUID, conserve les deux index physiques, puis est ajouté après la dernière définition. Le compteur augmente d'un.
 - Le retour est le nouvel ID ordinal.
 
-Queues exactes produites après `[name_len][name]` :
+La partie après le nom est construite ainsi :
 
 ```text
-src_offset == 0:
-01 00 30 44 08 | length UInt32 (valeur bornée à 24 bits)
-| 00×8 | FF×7 FE
-| FF 00 00 00 00 FF FF 04 00 04 00 | 00×21 | FF FF FF FF 00 00
+offset nul, durée UInt24       : 01 00 30 44 08 |                 durée UInt24
+offset UInt24, durée UInt24    : 01 30 30 44 08 | offset UInt24 | durée UInt24
+offset UInt24, durée UInt32    : 01 30 40 44 08 | offset UInt24 | durée UInt32
+offset UInt32, durée UInt24    : 01 40 30 44 08 | offset UInt32 | durée UInt24
 
-0 < src_offset <= 0xFFFFFF et length <= 0xFFFFFF:
-01 30 30 44 08 | src_offset UInt24 | length UInt24
-| 00×8 | FF×8
-| FE FF 00 00 00 00 FF FF 04 00 04 00 | 00×21 | FF FF FF FF 00 00
-
-0 < src_offset <= 0xFFFFFF et length > 0xFFFFFF:
-01 30 40 44 08 | src_offset UInt24 | length UInt32
-| 00×8 | FF×8
-| FE FF 00 00 00 00 FF FF 04 00 04 00 | 00×21 | FF FF FF FF 00 00
-
-src_offset > 0xFFFFFF et length <= 0xFFFFFF:
-01 40 30 44 08 | src_offset UInt32 | length UInt24
-| 00×8 | FF×8
-| FE FF 00 00 00 00 FF FF 04 00 04 00 | 00×21 | FF FF FF FF 00 00
+puis, dans les quatre cas :
+ts1 UInt32 | ts2 UInt32 | FF × 8
+FE FF 00 00 00 00 FF FF 04 00 04 00 | 00 × 21 | gain_index Int32 | 00 00
 ```
 
-Les deux champs `00×8` sont les deux timestamps UInt32, initialisés à zéro par un appel direct à `create_subclip()`. Le split utilise les modèles `01 30 30` ou `01 30 40` pour son fragment droit et remplace ces deux timestamps par le cut absolu. Son modèle gauche utilise `01 00 30 44 08`, écrit une longueur UInt32 et recopie les deux triplets temporels de la source selon la disposition spécialisée décrite en 6.2, avec les octets terminaux `00` puis `FF`.
+L'appel direct initialise les deux timestamps à zéro. L'index de gain est hérité, y compris −1 (gain implicite). Pour un index actif, l'enregistrement doit exister dans le dictionnaire valide. Les positions de gain restent relatives à la source, sans décalage ni suppression des points hors du fragment. Aucune copie du dictionnaire n'est créée par la coupe; un changement ultérieur isole l'enregistrement partagé (§9.6).
+
+L'ajout d'une définition ne doit jamais réactiver un événement orphelin. Avant l'ajout, le code vérifie les seuls nouveaux ordinaux Audio sur les playlists visibles ou cachées. Une collision Audio est refusée sans effacer l'événement. Un numéro de macro de groupe, de géométrie de fade ou un autre ordinal hors plage n'est pas une collision. Cette règle couvre le split, les sous-clips, les trims par montant, `keep_clip_regions()` et `import_audio()`. Le relink possède une purge spécifique des seuls orphelins visibles (§6.4).
 
 `trim_clip_start()` et `trim_clip_end()` exigent exactement un placement audio visible de 35 octets, aucun fondu associé et `+33 == 0`. Ils créent une nouvelle définition via `create_subclip()`, puis relient uniquement ce placement au nouvel ID.
 
 - Trim Start : ajoute le montant à `src_offset`, soustrait le montant de la longueur et avance le timestamp `0x104f` du même nombre d'échantillons. Il remplace aussi les deux timestamps UInt32 de la nouvelle définition `0x2628` par ce nouveau départ absolu; cette valeur doit donc tenir sur UInt32.
-- Trim End : conserve `src_offset` et le timestamp, puis réduit uniquement la longueur.
+- Trim End : conserve la position sur la timeline, l'offset source et les deux horodatages de définition lorsque le marqueur est `0x44`. La paire est conservée même si ses valeurs diffèrent. Sans paire de ce type, la nouvelle définition utilise la paire nulle du sous-clip, sans inventer de conversion du champ opaque.
 - Le montant doit être un entier strictement positif et inférieur à la longueur.
 - Les noms générés sont `-tS` ou `-tE`, puis `-02`, `-03`, etc. en cas de collision. Un trim composé cible le nom généré par le trim précédent.
 - Toute erreur restaure l'arbre et `_removed_offsets`.
@@ -710,7 +826,20 @@ Les deux champs `00×8` sont les deux timestamps UInt32, initialisés à zéro p
 
 `relink_clip(track_name, clip_name, placement_start_samples, new_clip_name, source_audio_path, new_audio_path, replacement_audio_path=None)` reproduit le cas comparatif Pro Tools où deux placements partagent d'abord un WAV, puis l'un d'eux référence une identité physique indépendante. Le ciblage exige une définition de nom unique et exactement un événement audio sur la piste demandée dont le timestamp UInt64 égale `placement_start_samples`; la valeur doit aussi tenir sur UInt32 pour les champs temporels des layouts relink vérifiés. Le dernier argument facultatif fournit un WAV rendu dont seul le chunk PCM `data` sera installé dans le clone.
 
-`get_relink_write_status(track_name, clip_name, placement_start_samples)` est le préflight public strictement **en lecture seule**. Il résout le même placement exact, valide d'abord la géométrie `0x2628` que le writer accepte, puis inspecte la définition `0x2629`, son index média `+96`, l'entrée directe `0x1003` et le header brut `0x2106`, sans modifier l'arbre, le WAV ni la table `0x0002`. Une géométrie décodée mais non écrivable retourne `{"supported": false, "code": "unsupported_clip_layout"}`; une géométrie absente ou tronquée retourne `unverified_clip_layout`. Pour un virtuel utilisant un header `0x2106` autre que les longueurs natives 142/151, le résultat est `{"supported": false, "code": "premiere_virtual_media", "detail_header_length": N}`; le corpus Premiere observé retourne `N=173`. Si le catalogue ou le header ne peut pas être vérifié sans heuristique, le résultat est également `supported=false` avec un code `unverified_*`. Un résultat positif garantit que le writer ne rejettera pas la géométrie `0x2628`, mais toutes les autres préconditions de `relink_clip()` restent obligatoires.
+`_relink_target()` est commun au précontrôle et à l'écriture : ID audio, piste et départ en échantillons doivent donner un seul placement. Les événements en ticks, en boucle ou de profil audio alternatif ne peuvent pas être ciblés ou purgés (`supported=False`, `unsupported_placement`). Leur simple présence sur une autre occurrence valide ne change pas son éligibilité. Les IDs de fondu et de groupe ne peuvent pas devenir des cibles, même s'ils coïncident avec l'ID audio.
+
+`get_relink_write_status(track_name, clip_name, placement_start_samples)` est strictement en lecture seule. Il vérifie la géométrie du clip, le placement exact, l'identité et le catalogue, l'en-tête média, les compteurs, les collisions d'ID hors timeline principale et le calcul des références. Un nom absent/ambigu ou un placement non unique peut lever une exception. Le résultat ne valide pas les chemins, les nouveaux noms, l'identité ni le PCM d'un WAV fourni ultérieurement.
+
+| Code | `supported` | Sens |
+|---|---|---|
+| `verified_virtual_media`, `not_virtual_media` | vrai | Profil binaire accepté. Le second libellé est historique pour le flag `0x0001`, **pas** une classification parent/virtuel. |
+| `unverified_clip_layout`, `unsupported_clip_layout` | faux | Définition non décodable/non plate, ou géométrie non prise en charge par le writer. |
+| `unverified_media_catalog` | faux | Identité, index physique, catalogue, compteurs ou réutilisation d'un ID non vérifiables. |
+| `unverified_media_header` | faux | Enregistrement média absent, dupliqué, tronqué ou de géométrie inconnue. |
+| `premiere_virtual_media` | faux | En-tête variable hors des tailles 142/151, avec `detail_header_length`. Code historique : ne prouve pas la provenance du fichier. |
+| `invalid_time_reference` | faux | Timestamp ou différence de références hors limites. |
+
+Le précontrôle reste conservateur pour **tous** les en-têtes de longueur variable. Le writer bloque lui-même ce cas sur les profils à référence incorporée, même si l'appelant saute le précontrôle. Pour la seule racine à deux références identiques ci-dessous, le chemin de compatibilité historique peut préserver un préfixe variable d'au moins 142 octets avec queue compatible. Ce comportement est testé synthétiquement, pas présenté comme un nouveau profil validé dans Pro Tools.
 
 Préconditions binaires :
 
@@ -718,18 +847,18 @@ Préconditions binaires :
 - un unique `0x103a` ordonné suivant le format de 5.3, avec exactement un nom par `0x1003`, au moins un nœud de queue, les compteurs de nœud consécutifs `N+1..N+K` et les deux compteurs initiaux égaux à `N+K+2` et `N+K+1`;
 - des ordinaux `0x1003` one-based consécutifs;
 - un enregistrement fixe de lien média de 104 octets dans le `0x2629` source, avec index UInt32 little-endian à `+96`, et un enregistrement fixe d'identité de 48 octets. Le parseur générique peut avoir découpé un `5A xx 00 00 00 00 00` fortuit comme bloc vide : `_validated_2629_fixed_records()` resérialise alors tous les items situés entre `0x2628` et `0x4403`, puis après `0x4403`, et exige exactement 48 puis 104 octets;
-- soit le layout racine spécial `00 00 30 44 00`, avec deux références temporelles UInt32 identiques, soit un layout de production **natif Pro Tools** parent ou virtuel de flag `0x0000`/`0x0001`/`0x2000`/`0x2001`/`0x3000`/`0x3001`/`0x4001`, dont les deux octets de géométrie valent normalement `(high_nibble | 0x04), 0x08` puis un sélecteur de longueur vérifié. L'exception écrivable validée est `0x3000`/`0x20`/`0x44`/`0x08` (offset UInt24, longueur UInt16). Les flags `0x0000`, `0x2000` et `0x3000` sont donc aussi relinkables; leurs offsets source sont respectivement de largeur 0, UInt16 et UInt24. Le writer conserve le flag, la queue opaque et la géométrie temporelle existante. Les marqueurs Premiere observés `0x3001`/`0x30`/`0x04|0x84`/`0x08` sont décodés à la lecture seulement : aucun relink écrit n'est spécifié pour eux;
-- dans le `0x1003` modèle de relink natif, un `0x1001` brut de 31 octets — réassemblé si ses octets ont fortuitement formé un faux bloc vide — et un `0x2106` de 142 ou 151 octets avec une queue de 58 octets. Les headers Premiere de 169/173 octets sont observés et préservés par le lecteur, mais leur écriture n'est pas validée;
+- soit la racine spéciale `00 00 30 44 00`, avec deux références UInt32 identiques à `A+8` et `A+12`; soit un profil à référence incorporée portant un flag de `0x0000/0001/2000/2001/3000/3001/4001` et un sélecteur de longueur `0x10/20/30/40`. Le marqueur à `A+3` vaut normalement `((flags >> 8) & 0xf0) | 0x04`, suivi obligatoirement de `08`. Exceptions limitées : `0x3000/20/44/08` et `0x3001/30/04|84/08`. Accepter le marqueur ne suffit pas : le contrôle du média reste obligatoire;
+- dans le `0x1003` modèle, exactement un enfant direct `0x1001` de 31 octets après réassemblage et un `0x2106` avec un en-tête brut unique de 142 ou 151 octets suivi d'une queue brute unique de 58 octets (exception de compatibilité racine ci-dessus). Ces contrôles et ceux des compteurs précèdent la création du WAV;
 - un fichier RIFF/WAVE little-endian possédant exactement un chunk `bext` d'au moins 412 octets, `minf` d'au moins 16, `regn` d'au moins 92 et `umid` d'au moins 24;
 - une référence temporelle UInt64 à `bext+338` égale soit aux deux UInt64 à `regn+44`/`regn+52`, soit au second lorsque le premier vaut zéro dans le layout de production, et égale au UInt32 du `0x2106` physique source. La paire racine `0x2628` est toujours validée; une référence incorporée virtuelle peut être spécifique à l'application et n'est pas utilisée pour valider le WAV. Lorsque le stem `regn` se termine avant `+76`, les deux tokens UInt64 à `+76`/`+84` doivent être identiques; le layout de production à stem long ne possède pas ces champs exploitables.
 
-Le basename source doit correspondre au nom indexé par le PTX. Si le stem UTF-8 incorporé dans `regn` correspond au stem physique, il est remplacé; une abréviation de production divergente, par exemple `Rdy` contre `Ready`, est préservée sans être interprétée comme une erreur. Le nouveau nom physique doit être absent du catalogue, le chemin de destination absent et son dossier existant. Dans l'usage normal, l'appelant construit les deux chemins à partir du dossier `Audio Files` frère du fichier PTX; les libellés de la queue `0x103a` n'interviennent jamais dans cette résolution. Le stem UTF-8 du nouveau WAV doit différer du stem source tout en ayant exactement la même longueur, afin de rester compatible avec les champs fixes de l'identité physique.
+Le basename source doit correspondre au nom indexé par le PTX. Si le stem UTF-8 incorporé dans `regn` correspond au stem physique, il est remplacé; une abréviation de production divergente, par exemple `Rdy` contre `Ready`, est préservée sans être interprétée comme une erreur. Le nom du nouveau clip doit être distinct de celui de **toutes** les définitions audio, source comprise, car elle reste dans le catalogue. Le nouveau nom physique doit être absent du catalogue, le chemin de destination absent et son dossier existant. Dans l'usage normal, l'appelant construit les deux chemins à partir du dossier `Audio Files` frère du fichier PTX; les libellés de la queue `0x103a` n'interviennent jamais dans cette résolution. Le stem UTF-8 du nouveau WAV doit différer du stem source tout en ayant exactement la même longueur, afin de rester compatible avec les champs fixes de l'identité physique.
 
 Mutation PTX :
 
 1. Supprime transactionnellement tout événement audio visible dont l'ID est hors de la Clip List courante, en décrémentant sa playlist et en collectant ses offsets pour la purge `0x0002`; cette normalisation empêche qu'un nouvel ordinal ne réactive un événement obsolète. Clone ensuite le `0x1003` source **uniquement dans un catalogue natif vérifié**, efface tous ses offsets, lui attribue l'ordinal suivant et synchronise ses identifiants `0x1001`/`0x2106` avec le nouvel UMID du WAV. Le FILETIME à `+29` est arrondi vers le bas à la seconde et le second vaut exactement une seconde de moins; tous deux ont donc un reste nul modulo `10 000 000`. Cette règle ne décrit pas les catalogues Premiere.
 2. Incrémente les deux compteurs d'en-tête et tous les compteurs de nœud de la queue `0x103a`, y insère un enregistrement conservant le suffixe `EVAW` ou nul du catalogue, incrémente le compteur `0x1004` et place le clone après le dernier `0x1003`.
-3. Clone le `0x2629`, normalise ses deux enregistrements fixes, génère un nouvel ID ordinal à `identity+0` et un UUID aux octets `identity+23..+38` — l'octet sentinelle `+22` est préservé —, remplace le nom `0x2628`, puis écrit le nouvel index physique UInt32 à `media_link+96`. La nouvelle référence média, dans le PTX et dans le WAV, vaut strictement `placement_start_samples − src_offset`; une racine réécrit sa paire temporelle au placement, tandis qu'un virtuel conserve intégralement sa queue et sa référence incorporée.
+3. Clone le `0x2629`, normalise ses deux enregistrements fixes, renouvelle l'UUID à `identity+23..+38`, conserve la sentinelle +22 et écrit le nouvel index **physique** à `identity+0` et `media_link+96`. La nouvelle référence média PTX/WAV vaut `placement_start_samples − src_offset`. Une racine reçoit deux fois la position du placement. Pour un profil à référence incorporée, le champ UInt32 à `A+5+largeur_source+largeur_durée` devient `nouvelle_référence_média + (ancienne_valeur_incorporée − ancienne_référence_média)`; la différence doit être positive ou nulle. Les autres octets sont conservés. Les résultats doivent tenir sur UInt32.
 4. Incrémente `0x262a`, insère le clone après la dernière définition et remplace uniquement l'ID UInt32 à `0x104f+2` de l'événement ciblé.
 5. Aucun enregistrement `0x0002` n'est ajouté : les neuf nouveaux blocs ont des offsets neufs et la référence Pro Tools comparative conserve une table `0x0002` de taille identique.
 
@@ -739,9 +868,9 @@ Mutation WAV :
 - dans la référence d'origine de 32 octets de `bext`, seuls les quatre octets ASCII `+294..+297` (`bext+288+6..9`) sont renouvelés, conformément à la comparaison native; le reste est préservé. `bext` reçoit aussi la date/heure locale, une référence temporelle égale à `placement_start_samples − src_offset` et le nouvel UMID; `minf` reçoit le FILETIME exact non arrondi;
 - `regn` préserve son mode de références : `(new,new)` dans le layout court et `(0,new)` dans le layout de production. Les deux tokens opaques sont renouvelés seulement lorsqu'ils existent avant le stem; le stem est remplacé seulement lorsqu'il concordait avec le nom physique. `regn` et `umid` reçoivent l'identifiant compact concordant;
 - si `replacement_audio_path` est fourni, son RIFF doit posséder un unique `fmt ` d'au moins 16 octets et un unique `data`. Seuls PCM `0x0001` et WAVE_EXTENSIBLE `0xFFFE` avec sous-format PCM `1` sont admis. Canaux, fréquence, byte rate, block align, bits par échantillon et taille exacte de `data` doivent égaler le clone; les octets PCM sont copiés par blocs de 1 Mio sans remplacer les autres chunks;
-- le remplacement final est atomique et ne peut écraser un fichier existant.
+- la publication installe le WAV complet sans écraser un chemin existant, y compris s'il apparaît entre le contrôle initial et la fin du clonage. Windows : `os.rename()` sans remplacement. POSIX : `os.link()` dans le même dossier puis retrait du nom temporaire; si le volume interdit les liens physiques, l'opération échoue sans écrasement. L'échec du seul nettoyage après publication est journalisé.
 
-La mutation de l'arbre PTX est transactionnelle. Une erreur avant le remplacement final supprime le temporaire et restaure l'arbre. Après succès, le WAV existe déjà mais la session n'est encore qu'en mémoire : l'appelant doit exécuter `save()` et nettoyer le WAV lui-même si cette sauvegarde ultérieure échoue. Le retour est un dictionnaire contenant le nouvel ID de clip, son nom, l'index physique et le nom du WAV.
+La mutation de l'arbre PTX est transactionnelle. Une erreur avant la publication supprime le temporaire et restaure l'arbre. Après succès, le WAV existe déjà mais la session n'est encore qu'en mémoire : l'appelant doit exécuter `save()` et nettoyer le WAV lui-même si cette sauvegarde ultérieure échoue. Le retour est un dictionnaire contenant le nouvel ID de clip, son nom, l'index physique et le nom du WAV.
 
 ### 6.5 Construction d'une session audio depuis un template
 
@@ -781,11 +910,11 @@ Le builder ne crée, ne supprime et ne renomme aucune piste. Chaque piste demand
 | `clip_name` | optionnel | Nom UTF-8 dans la Clip List; par défaut, stem de `physical_filename` suivi de `.A1`. |
 | `placement_start_samples` | optionnel | Timestamp absolu UInt64 du placement; par défaut, référence temporelle BWF du WAV. Les booléens ne sont pas des entiers acceptables. |
 
-L'ordre d'itération est conservé exactement dans le manifeste retourné, les catalogues média, la Clip List et leurs IDs. **Depuis1.6.2** : l'ordre physique des événements est désormais distinct, stable et chronologique par `start_samples` au sein de chaque playlist. Les basenames physiques et les noms de clips doivent être uniques sans tenir compte de la casse. Une application cliente choisit son ordre de catalogue, ses regroupements et ses pistes sans devoir trier elle-même les placements.
+L'ordre d'itération est conservé exactement dans le manifeste retourné, les catalogues média, la Clip List et leurs IDs. **Depuis 1.6.2** : l'ordre physique des événements est désormais distinct, stable et chronologique par `start_samples` au sein de chaque playlist. Les basenames physiques et les noms de clips doivent être uniques sans tenir compte de la casse. Une application cliente choisit son ordre de catalogue, ses regroupements et ses pistes sans devoir trier elle-même les placements.
 
 Chaque source doit être un RIFF/WAVE little-endian. Le format audio accepté est strictement WAVE_EXTENSIBLE `0xFFFE`, sous-format IEEE float `00000003-0000-0010-8000-00AA00389B71`, mono, 48 kHz, 32 bits, `byte_rate=192 000`, `block_align=4` et `valid_bits=32`. Un seul `fmt ` d'au moins 40 octets, un seul `fact` d'au moins 4 octets, un seul `data` non vide et un seul `bext` d'au moins 412 octets sont requis. Le compteur UInt32 de `fact` doit égaler `data_size / 4`; cette durée doit tenir dans la largeur sélectionnée par le profil (UInt24 ou UInt32). La référence temporelle UInt64 à `bext+338` doit tenir sur UInt32. Les 32 premiers octets du basic UMID à `bext+348` ne peuvent être tous nuls.
 
-Des événements d'une même piste peuvent se chevaucher. **Depuis1.6.2** : avant de modifier les prototypes/catalogues, `_chronological_audio_import_placements()` groupe les paires `(ID ordinal original, metadata)` par piste et les trie de manière stable par sample de départ. Pour préserver la priorité du caller, l'ordre relatif de chaque paire qui se chevauche doit rester celui du manifeste. Les plages sont `[start_samples,end_samples)`; deux plages contiguës ne se chevauchent pas. Les départs identiques conservent l'ordre d'entrée, et les pistes sont indépendantes. Un conflit réel est refusé par `NotImplementedError`, sans réordonnancement heuristique, trim, déplacement, mixage, crossfade ou changement de piste. Les événements disjoints peuvent être réordonnés autour d'un overlap dont la priorité reste inchangée.
+Des événements d'une même piste peuvent se chevaucher. **Depuis 1.6.2** : avant de modifier les prototypes/catalogues, `_chronological_audio_import_placements()` groupe les paires `(ID ordinal original, metadata)` par piste et les trie de manière stable par sample de départ. Pour préserver la priorité du caller, l'ordre relatif de chaque paire qui se chevauche doit rester celui du manifeste. Les plages sont `[start_samples,end_samples)`; deux plages contiguës ne se chevauchent pas. Les départs identiques conservent l'ordre d'entrée, et les pistes sont indépendantes. Un conflit réel est refusé par `NotImplementedError`, sans réordonnancement heuristique, trim, déplacement, mixage, crossfade ou changement de piste. Les événements disjoints peuvent être réordonnés autour d'un overlap dont la priorité reste inchangée.
 
 Le contrôle est un balayage des événements triés : un min-heap des fins expire les plages dont `end <= start`, un ensemble contient les IDs actifs et un max-heap des IDs d'entrée retrouve le dernier ordinal actif (suppression paresseuse des entrées expirées). Si ce maximum dépasse l'ID courant, une paire overlapping serait inversée par le tri et est refusée. Complexité O(N log N), sans seuil lié au nombre ou au nom des clips. Les catalogues/définitions/IDs ne sont pas réordonnés.
 
@@ -816,7 +945,7 @@ Le builder ne génère ni `DGDA`, ni `minf`, ni `regn`. Les sources doivent déj
 
 Le retour est un dictionnaire compatible JSON : `session_path`, `audio_files_directory`, `track_count`, la liste `tracks` des noms distincts ciblés dans l'ordre de première utilisation et la liste `clips`. Chaque clip donne son ordre, ses chemins source/destination, son filename physique, son nom de Clip List, sa piste, sa référence BWF, son début de placement, sa longueur et sa fin en échantillons.
 
-### 6.6 Suppression d'un placement audio (`delete_clip`), validé non publié
+### 6.6 Suppression d'un placement audio (`delete_clip`), validé
 
 `delete_clip(clip_name)` supprime le placement principal, **pas** la définition
 du clip, son gain, son média ou son fichier physique. Ouverture, sauvegardes
@@ -872,7 +1001,7 @@ Retour : nombre d'événements timeline retirés, `1` (audio seul) ou `2`
 survivants et champs opaques ne sont ni supprimés ni renumérotés. Les IDs de
 macros de groupe numériquement égaux à l'ID audio ne sont pas des cibles.
 
-### 6.7 Trims en place (`trim_clip_head` / `trim_clip_tail`), profil validé non publié
+### 6.7 Trims en place (`trim_clip_head` / `trim_clip_tail`), profil validé
 
 Ces deux méthodes prennent `clip_name` et `cut_samples`, **position absolue
 session en échantillons**, entier non booléen dans UInt32. Ce n'est ni un
@@ -926,10 +1055,9 @@ Le head natif observé conserve, lui, une copie supplémentaire de l'ancien
 clip avec le même nom : ce backup est intentionnellement absent du contrat
 en place. Une source avec noms homonymes demeure refusée, même si une seule
 de ces définitions est placée. Comparaisons et saves Pro Tools validés : A.36.
-`trim_clip_start/end`, `_trim_clip` et
-`create_subclip` historiques restent AST-identiques au HEAD de référence.
+Les trims par montant (§6.3) et les trims en place sont deux opérations distinctes.
 
-### 6.8 Conservation de plages (`keep_clip_regions`), non publié, profil validé
+### 6.8 Conservation de plages (`keep_clip_regions`), profil validé
 
 `keep_clip_regions(clip_name, regions)` garde les paires `(start,end)` absolues
 session en samples. Retour : nombre de fragments; `save()` séparé. Paires
@@ -949,9 +1077,9 @@ Placement complet `0 <= start < end <= UInt32`.
 Liste 262a : raw compteur4 puis définitions2629 contiguës, sans trailer ajouté.
 Cible 2629/type11 exactement : 2628/type4/raw unique, identité raw48,
 opaque4403/type1 natif et lien raw104. Préfixe/suffixe de l'identité et
-structure opaque/media-link exacts aux références, octet95 du lien=1,
+structure opaque/media-link exacts aux références, octet 95 du lien = 1,
 ses quatre derniers octets nuls; champs opaques intermédiaires et index
-média copiés sans modification. UUID situé à raw48+23..+38 (octet22 FF).
+média conservés. L'UInt32 à raw48+0 doit égaler celui à raw104+96, sans exiger l'index zéro. UUID situé à raw48+23..+38 (octet 22 FF).
 Nom exact; seuls headers `01 10 20 44 08`, `01 10 30 44 08`,
 `01 30 20 44 08`, `01 30 30 44 08` : sourceUInt8/UInt24 positive,
 longueurUInt16/UInt24, suivies de deux UInt32 définis égaux au placement
@@ -980,7 +1108,7 @@ validé et save Pro Tools : A.37; trois fragments/autres tailles/cadences et
 compositions supplémentaires sont des tests automatisés, pas des ouvertures
 manuelles distinctes revendiquées.
 
-### 6.9 Ajout d'un média natif PCM24 (`import_audio`), non publié, profil validé
+### 6.9 Ajout d'un média natif PCM24 (`import_audio`), profil validé
 
 Signature publique : `import_audio(track_name, audio_path, start_samples,
 prototype_clip_name, clip_name=None) -> clip_id`. Elle ajoute un fichier complet
@@ -1033,25 +1161,27 @@ reste strict et séparé. Validationnative/saveProTools A.38;18tests writer.
 
 Une opération de fondu exige exactement une racine `0x2630`. Son premier segment commence par un compteur UInt32 égal au nombre de `0x262f` directs, chacun possédant un payload brut.
 
-Chaque événement Fade (`0x104f[15] = 0x01`) utilise son UInt32 à `+2` comme index ordinal de `0x262f`. Chaque index doit être valide et utilisé une seule fois dans les playlists principales validées. Par défaut, `_validated_fade_geometry_bindings()` exige aussi que le nombre d'événements égale celui des géométries : ce contrat d'écriture reste inchangé.
+Chaque événement Fade (classification par enveloppe et queue, §4.2) utilise son UInt32 à `+2` comme index ordinal de `0x262f`. Chaque index doit être valide et utilisé une seule fois dans les playlists principales validées. Par défaut, `_validated_fade_geometry_bindings()` exige aussi que le nombre d'événements égale celui des géométries : ce contrat d'écriture reste inchangé.
 
-Lecture depuis1.6.3 : `get_timeline_clips()` passe `allow_unused=True` au validateur de liens. Le catalogue peut alors contenir des géométries non placées; elles ne produisent aucune ligne de timeline et restent intactes. Le compteur UInt32 doit toujours correspondre exactement au nombre de définitions directes, leurs payloads doivent rester présents/bruts, et tous les IDs placés doivent être valides et uniques. La géométrie de chaque fade effectivement placé doit ensuite être décodable et associée à un placement audio unique. Une définition inutilisée ne constitue ni un fade implicite ni une autorisation de writer. Les catalogues inutilisés, même sans événement Fade visible, sont validés structurellement mais leurs payloads ne sont pas interprétés en plages audio. `allow_unused` doit être un booléen (`TypeError` sinon); les writers n'activent jamais cette option.
+Lecture depuis 1.6.3 : `get_timeline_clips()` passe `allow_unused=True` au validateur de liens. Le catalogue peut alors contenir des géométries non placées; elles ne produisent aucune ligne de timeline et restent intactes. Le compteur UInt32 doit toujours correspondre exactement au nombre de définitions directes, leurs payloads doivent rester présents/bruts, et tous les IDs placés doivent être valides et uniques. La géométrie de chaque fade effectivement placé doit ensuite être décodable et associée à un placement audio unique. Une définition inutilisée ne constitue ni un fade implicite ni une autorisation de writer. Les catalogues inutilisés, même sans événement Fade visible, sont validés structurellement mais leurs payloads ne sont pas interprétés en plages audio. `allow_unused` doit être un booléen (`TypeError` sinon); les writers n'activent jamais cette option.
 
 | Géométrie | Taille | Champs lus/écrits |
 |---|---:|---|
 | Fade In | 22 | Discriminateur `0x20` à `+5`; longueur UInt16 à `+8`; mode créé `0x03` à `+10`; forme à `+11`. L'ancre de l'événement est le début du fade et doit correspondre au début d'un placement audio unique. |
+| Fade In UInt24 (lecture) | 23 | `00 00 00 00 00 30 00 00`, durée UInt24 positive à +8, `03` à +11, forme `01` ou `02` à +12, dix zéros. Même ancre de début. |
 | Fade Out | 26 ou 27 en lecture; 27 en création | Discriminateur créé `0x22` à `+5`; longueur UInt16 à `+8`; la création la répète à `+10`, écrit le mode `0x02` à `+12` et la forme à `+13`. L'ancre est la fin du fade et doit correspondre à la fin d'un placement unique. |
-| Fade Out UInt24 (non publié, lecture seule) | 29 | Discriminateur requis `0x33` à `+5`; longueur UInt24 LE à `+8`, répétée à `+11`; les deux valeurs doivent être égales et positives. Mode requis `0x02` à `+14`. Les autres octets, dont la forme à `+15`, sont opaques et préservés. L'ancre est la fin du fade, associée à la fin d'un placement audio unique. |
+| Fade Out UInt24 (lecture seule) | 29 | Discriminateur requis `0x33` à `+5`; longueur UInt24 LE à `+8`, répétée à `+11`; les deux valeurs doivent être égales et positives. Mode requis `0x02` à `+14`. Les autres octets, dont la forme à `+15`, sont opaques et préservés. L'ancre est la fin du fade, associée à la fin d'un placement audio unique. |
 | Crossfade | 34 | Discriminateur créé `0x22` à `+5`; pré-roll UInt16 à `+8`; durée totale UInt16 à `+10`; mode `0x01` à `+12`; Equal Power `0x01` à `+13`. L'ancre est le cut. |
-| Post Crossfade compact, lecture seule depuis1.6.3 | 32 | Header requis `00 00 00 00 00 20 00 00`; durée UInt16 LE positive à `+8`; mode/forme exacts `01 01` à `+10/+11`; vingt octets nuls à `+12..+31`. Aucun champ de pré-roll : le début est l'ancre de l'événement, la fin vaut ancre + durée. |
+| Post Crossfade compact, lecture seule depuis 1.6.3 | 32 | Header requis `00 00 00 00 00 20 00 00`; durée UInt16 LE positive à `+8`; mode/forme exacts `01 01` à `+10/+11`; vingt octets nuls à `+12..+31`. Aucun champ de pré-roll : le début est l'ancre de l'événement, la fin vaut ancre + durée. |
+| Crossfade à largeurs variables (lecture) | 33 ou 36 | Cinq zéros, sélecteur, deux zéros. À +8, pré-roll puis durée LE : `21` = UInt8/UInt16, `33` = UInt24/UInt24. Suivis de `01 01`. Exiger `0 < pré-roll ≤ durée`; queue opaque. Début = ancre − pré-roll. |
 
-Une autre longueur de payload placé est rejetée. Pour la lecture d'un crossfade de32 ou34 octets, l'audio droit commençant à l'ancre est préféré; l'audio gauche finissant à l'ancre sert de repli. L'association doit rester unique. Ce contrat existant associe une ligne de fade à un clip; il ne constitue pas un moteur de rendu ni une liste publique des deux sources du crossfade.
+Une autre longueur de payload placé est rejetée. Pour la lecture d'un crossfade de 32, 33, 34 ou 36 octets, l'audio droit commençant à l'ancre est préféré; l'audio gauche finissant à l'ancre sert de repli. L'association doit rester unique. Ce contrat existant associe une ligne de fade à un clip; il ne constitue pas un moteur de rendu ni une liste publique des deux sources du crossfade.
 
 `_decode_compact_post_crossfade_length()` accepte uniquement le profil32 exact de la table, pour toute durée positive dans UInt16. Un autre header/mode/forme/padding ou une taille différente est refusé; une durée nulle est refusée séparément. Les octets sont lus sans mutation ni conversion de32 vers34 octets. Une capture native a corroboré les bornes; les autres occurrences du même schéma se lisent avec leurs propres données, sans whitelist de noms, timestamps ou durées de fixtures.
 
 L'écriture du compact n'est pas ajoutée. Les opérations temporelles qui résolvent les fades d'un clip refusent une géométrie32 dont l'ancre touche son début ou sa fin, sur la même playlist, même si le flag de lien `0x104f+33` n'est pas activé. `add_fade()` applique également ce refus avant de créer une géométrie. La bijection stricte du catalogue reste une précondition des writers; le mode `allow_unused=True` demeure réservé au reader. Les noms/mute/gains indépendants ne deviennent pas des writers du profil compact. Le profil Sync Point audio garde sa restriction d'édition séparée (§5.1).
 
-Le chemin local non publié `_decode_fade_out_length()` conserve le décodage historique UInt16 pour 26/27 octets et lit uniquement le nouveau profil vérifié 29/`0x33`/`0x02`. Un profil de 29 octets à largeur ou mode différent, deux durées divergentes ou une durée nulle est rejeté sans mutation. Le début calculé `anchor - duration` ne peut pas être négatif. Aucune déduction générique depuis les nibbles ni fallback par longueur n'est ajouté pour les autres tailles; le fade-out compact de 25 octets décrit dans la contribution reste non vérifié et refusé.
+Le chemin `_decode_fade_out_length()` conserve le décodage historique UInt16 pour 26/27 octets et lit uniquement le nouveau profil vérifié 29/`0x33`/`0x02`. Un profil de 29 octets à largeur ou mode différent, deux durées divergentes ou une durée nulle est rejeté sans mutation. Le début calculé `anchor - duration` ne peut pas être négatif. Aucune déduction générique depuis les nibbles ni fallback par longueur n'est ajouté pour les autres tailles; le fade-out compact de 25 octets décrit dans la contribution reste non vérifié et refusé.
 
 Le lecteur utilise les durées exactes stockées dans le PTX, pas une durée nominale déduite du timecode affiché : l'arrondi des labels ne modifie pas le nombre d'échantillons. Les valeurs concrètes aux différentes cadences et les sauvegardes natives du profil UInt24 sont documentées en annexe A (§7.1).
 
@@ -1063,10 +1193,8 @@ La reconnaissance d'un fade-out attaché inclut aussi la taille 29 pour les gard
 
 - Types : `in` et `out`, sans tenir compte de la casse.
 - Formes : `power = 0x01` et `linear = 0x02`.
-- Fade In : l'ancre peut être au début du placement mais pas à sa fin; le fade s'étend vers la droite et doit rester dans le clip.
-- Fade Out : l'ancre peut être à la fin du placement mais pas à son début; le fade s'étend vers la gauche et doit rester dans le clip.
-- Le chemin d'écriture accepte techniquement une ancre intérieure. Le lecteur `get_timeline_clips()` ne peut toutefois réassocier un Fade In que si son ancre égale le début du placement, et un Fade Out que si elle égale sa fin. Pour une session relisible par toute l'API, les fades autonomes doivent donc rester des fades de bord.
-- La combinaison piste, définition et ancre doit résoudre un seul placement.
+- Fade In : ancre au début audible du placement, extension vers la droite. Fade Out : ancre à sa fin, extension vers la gauche. La durée doit tenir entièrement dans le clip. Les ancres intérieures ne permettraient pas la réassociation à la lecture et sont refusées.
+- Le bord choisi doit être unique parmi les placements audio de la piste et appartenir au clip demandé. Comme à la lecture, une macro de groupe ou une géométrie qui porte le même ordinal n'est pas un placement audio; les références audio orphelines sont ignorées.
 - Un fondu équivalent déjà lié à la même piste/ancre est refusé.
 - La nouvelle géométrie est ajoutée à la fin des géométries, tandis que le `0x1050` est inséré chronologiquement : avant un audio au même timestamp pour un Fade In, après pour un Fade Out.
 - Le `0x104f` créé mesure 35 octets, reste actif à `+0`, référence le nouvel index de géométrie à `+2` et n'active pas le lien crossfade à `+33`.
@@ -1081,12 +1209,12 @@ Pour tous les fondus créés, les octets `0x104f[15:35]` partent du modèle `01 
 
 - La géométrie de 34 octets utilise `pre_roll = floor(duration / 2)` et la durée totale demandée. Pour une durée impaire, l'échantillon excédentaire se trouve donc du côté droit.
 - Le mode et la courbe sont toujours Equal Power (`0x01`, `0x01`).
-- Le fondu est inséré immédiatement avant le fragment droit.
+- Le fragment gauche doit couvrir le pré-roll, le droit le reste. Un dépassement annule le split. Le début du fragment droit doit résoudre un seul placement audio à la coupe, sans confusion avec une macro ou un autre fondu. Le nouvel événement de fondu est inséré immédiatement avant ce fragment.
 - Le `+33` du fondu et celui du fragment droit passent à `0x01`; le mute du fondu reste `0x00`.
 - Les limites et refus du split s'appliquent intégralement.
 - Le retour normal est `None`.
 
-Les fondus existants peuvent être lus et de nouveaux fondus peuvent être ajoutés, mais aucune API ne permet de déplacer ou remodeler une géométrie existante. Le candidat `delete_clip()` §6.6 retire seulement le fade-out UInt24 unique avec son clip; il ne fournit pas une suppression indépendante/générale de fade. Move, duplicate, split et trims refusent les placements auxquels un fondu est attaché.
+Les fondus existants peuvent être lus et de nouveaux fondus peuvent être ajoutés, mais aucune API ne permet de déplacer ou remodeler une géométrie existante. `delete_clip()` §6.6 retire seulement le fade-out UInt24 unique avec son clip; il ne fournit pas une suppression indépendante/générale de fade. Move, duplicate, split et trims refusent les placements auxquels un fondu est attaché.
 
 `0x2077` n'est pas un cache de fondu : il appartient aux marqueurs. Aucun `0x2077` n'est nécessaire pour le calcul audio d'un fade.
 
@@ -1096,6 +1224,8 @@ Les fondus existants peuvent être lus et de nouveaux fondus peuvent être ajout
 
 - Vide : un seul segment brut de 12 octets, dont le UInt32 initial vaut zéro.
 - Peuplé : un segment initial de 4 octets contenant le compteur UInt32, uniquement des `0x2077` directs, puis un trailer brut de 8 octets. Le compteur doit égaler le nombre de marqueurs.
+
+En lecture seule, l'ancien `0x2030/4` utilise un trailer de quatre octets (huit au total si vide). Les `0x2077/14` observés ne fournissent pas de champ d'affectation au format des règles récentes. Ne pas leur inventer une règle nommée ni des commentaires.
 
 Le premier segment brut de chaque `0x2077` lu par l'API possède :
 
@@ -1108,7 +1238,7 @@ Le premier segment brut de chaque `0x2077` lu par l'API possède :
 | `+10+N` | 8 | Premier timestamp Int64; utilisé par `get_markers()`. |
 | `+18+N` | 8 | Second timestamp Int64; `add_marker()` écrit la même valeur pour créer un point. |
 
-`get_markers()` exige des index uniques dans toutes les règles reconnues et convertit le premier timestamp en timecode. Sans règle reconnue ou sans marqueur, il retourne `[]`.
+`get_markers()` exige des index uniques dans toutes les règles reconnues et convertit le premier timestamp en timecode. Sans règle reconnue ou sans marqueur, il retourne `[]`. Pour `timestamp >> 62 == 1`, le lecteur applique le décodage musical du §4.2 aux seuls marqueurs retenus avant la conversion SMPTE. Sans flag, pas de lecture du tempo. `add_marker()` exige `0 ≤ tc_samples < 2^62` pour ne pas écrire un flag involontaire.
 
 ### 8.1 Catalogue des règles de markers et filtre de lecture
 
@@ -1126,40 +1256,38 @@ Les entrées `0x251c` qui n’ont pas cette forme sont des entrées UI non-règl
 
 `get_markers(marker_track_name=None, *, include_comments=False)` reste entièrement en lecture seule. Sans argument, il retourne tous les marqueurs reconnus. Avec un nom de règle, il valide le catalogue ci-dessus et l’assignation de **chaque** marker, puis retourne uniquement ceux dont l’ordinal final correspond au nom demandé. Un catalogue absent, ambigu, invalide, un nom inconnu ou une assignation inconnue est refusé par `ValueError`; aucun repli par position ou par nom de marker n’est autorisé. `include_comments` est un Boolean strict; le champ `comment` n'est ajouté aux markers retournés que sur opt-in, selon §8.3. Les commentaires des markers écartés par le filtre ne sont pas décodés.
 
-`add_marker(name, tc_samples, index=None, comment=None)` exige :
+`add_marker(name, tc_samples, index=None, comment=None, *, profile=None)` exige :
 
 - Au moins une playlist principale entièrement valide.
 - Exactement une règle de marqueurs reconnue.
 - Un nom `str` sans NUL, encodable en UTF-8 et dont la taille tient sur UInt32.
-- Un timestamp entier entre `0` et `2^63-1`.
+- Un timestamp entier non booléen entre `0` et `2^62−1` inclus.
 - Un index explicite unique entre `1` et `65 535`, ou `max(index existant)+1`.
-- Pour l'extension non publiée de §8.3 : commentaire `None` ou `str` UTF-8 sans NUL, longueur en octets UInt32; `None` équivaut à la chaîne vide.
+- Pour l'extension de §8.3 : commentaire `None` ou `str` UTF-8 sans NUL, longueur en octets UInt32; `None` équivaut à la chaîne vide.
 
-Le marqueur créé dérive d'un modèle natif contenant `0x2506`, deux `0x4826`, un `0x4827` et des segments bruts. Le lecteur ne prétend pas que ces sous-blocs sont obligatoires dans toutes les révisions; ils décrivent seulement le modèle écrit par l'API. Un nouvel UUID RFC 4122 est injecté aux octets `23..38` du segment secondaire du `0x2077`, puis tous les offsets du modèle sont effacés avant insertion.
+Sur une règle vide, `profile=None` garde le modèle historique (`"legacy"`, une propriété). `profile="modern"` demande deux propriétés sur le type 5. En présence d’un modèle double, l’ajout automatique vérifie **tous** les points selon §8.2 avant de reprendre ce profil; refus du mélange et de la conversion implicite d’une règle existante. Un point à huit items ou à deux enfants `0x2506` déclenche une validation, jamais une reconnaissance par le seul nombre d’items.
+
+Le constructeur prépare le point complet : une ou deux propriétés `0x2506/3` (chacune `FF FF FF FF 00 00 00 00`), deux couleurs `0x4826/1`, un `0x4827/1` nul et une affectation de huit zéros. Un nouvel UUID est placé à `23+C` dans le brut secondaire (C = taille UTF-8 du commentaire). Les offsets du nouveau sous-arbre sont nuls. Les deux modèles emploient le même drapeau de population s’il est disponible.
 
 `add_marker()` retourne l'index effectivement écrit.
 
-**Drapeau de population legacy, correction non publiée validée en import direct** :
+**Drapeau de population legacy, correction validée en import direct** :
 quand le catalogue optionnel est présent, `_prepare_legacy_marker_population_flag()`
 résout l'unique `0x2519`, son unique `0x251b` direct (block_type1), puis l'entrée
 zéro `0x251c` directe (block_type2). Le compteur brut du catalogue est exactement
 UInt32 et égale le nombre de records directs; aucun autre item n'est accepté.
 Chaque record doit avoir un payload brut unique et un ID UInt16 lisible. La cible
 zéro est exactement 11 octets : `[UInt16 id=0][UInt32 name_len=0][Boolean][UInt32 id=0]`.
-Seul **+6** change à1 lors d'un ajout, à0 après suppression du dernier marqueur,
-à1 s'il en reste. Ce champ est corroboré par les trois oracles natifs de suppression
+Seul **+6** change à 1 lors d'un ajout, à 0 après suppression du dernier marqueur,
+à 1 s'il en reste. Ce champ est corroboré par les trois oracles natifs de suppression
 et leurs saves; les autres records/flags restent intacts. La préparation du
 payload précède toute mutation d'ajout/suppression. Un no-match de suppression
-ne répare pas le flag. Catalogue absent (pas de0x2519 ou pas de0x251b) : ancien
+ne répare pas le flag. Catalogue absent (pas de 0x2519 ou pas de 0x251b) : ancien
 contrat conservé, sans garantie d'import. Présent mais ambigu/inconnu : refus.
 Ce helper ne modifie ni les noms de règles ni les affectations des marqueurs et
 ne prétend pas étendre l'écriture aux autres profils de catalogue.
 
-Le profil moderne du contributeur à deux `0x2506` n'est pas intégré. Les
-commentaires sont adaptés séparément au profil historique selon §8.3, dont le
-writer conserve un seul `0x2506`. Huit
-régressions supplémentaires vérifient transitions, préservation/atomicité,
-cycles/restauration exacte et le résultat natif d'un import direct.
+Le profil à deux propriétés est couvert par comparaison binaire (UUID neutralisé), lecture, sauvegarde et relecture. Les preuves natives d’import direct qui suivent concernent **le profil historique à une propriété**, pas une nouvelle vérification de l’autre variante.
 L'essai Import Session Data dans Pro Tools 2024.3.1, sans ouverture/resauvegarde
 préalable de la source API, conserve le nom et les deux timestamps égaux du
 marqueur. La source API demeure byte-identique. La destination sauvegardée
@@ -1169,9 +1297,9 @@ par deux cycles API exacts et ses 159 records TOC standards restent valides.
 Cette observation ne définit pas un writer compact ou ses champs de commentaire;
 la présence/absence ou le nombre de `0x2506` ne suffit pas à identifier ce champ.
 
-L'API crée des marqueurs ponctuels seulement; elle ne modifie pas les marqueurs existants et ne crée pas de sélection ou de propriétés avancées de Memory Location. La suppression non publiée ci-dessous possède un contrat et une validation native distincts.
+L'API crée des marqueurs ponctuels seulement, sans création de sélection ni de propriétés avancées de Memory Location. L’édition d’une couleur (§8.4) est distincte de l’ajout et de la suppression.
 
-### 8.2 Suppression de markers ponctuels legacy — non publiée, validée dans Pro Tools
+### 8.2 Suppression de marqueurs ponctuels (validation Pro Tools du profil historique)
 
 Signature : `delete_marker(index=None, name=None)`. Au moins un critère est
 requis : index entier non booléen 1..65535; name `str` UTF-8 sans NUL, y compris
@@ -1186,24 +1314,13 @@ une racine `0x2030` non reconnue est refusé. Les autres conteneurs génériques
 non-marker restent opaques. Tous les markers directs sont validés avant filtre,
 même un point non ciblé ou une recherche sans résultat. Index globaux uniques.
 
-`_validated_deletable_point_marker()` exige type `0x12`/contenu `0x2077`,
-exactement sept items dans l'ordre suivant :
+`_validated_deletable_point_marker()` exige un `0x2077/0x12` de sept ou huit items, dont les deux copies du commentaire sont validées selon §8.3. Un commentaire non vide est accepté. Conditions supplémentaires :
 
-| Item | Forme requise |
-|---|---|
-| 0 | Brut `136 + N` octets : index UInt16 non nul +0, `03 09 00 00` +2, longueur N UInt32 +6, nom UTF-8 sans NUL +10; Int64 à +10+N et +18+N identiques et non négatifs. Les 110 octets suivants restent opaques. |
-| 1 | Bloc type3/`0x2506`, unique brut 8 octets; contenu opaque conservé. |
-| 2 | Brut 51 octets : vingt zéros, `00 ff ff`, UUID opaque 16 octets, douze ff. |
-| 3 et 4 | Deux blocs type1/`0x4826`, chacun unique brut 7 octets; UI opaque. |
-| 5 | Bloc type1/`0x4827`, unique brut 28 octets; contenu opaque. |
-| 6 | Brut 8 zéros, assignment réservé0/ordinal0 du profil legacy corroboré. |
+- index UInt16 non nul, marqueur `03 09 00 00` à +2, nom UTF-8 sans NUL; les deux timestamps sont égaux, non négatifs et inférieurs à `2^62`;
+- une ou deux propriétés, vecteur de réglages de taille 1; pour **deux** propriétés, les deux bruts de huit octets doivent être `FF FF FF FF 00 00 00 00`;
+- préfixe secondaire de quatre zéros; affectation finale de huit zéros (règle zéro).
 
-Ce profil ne reprend pas le reader permissif de la contribution. Ranges,
-forme moderne compacte sans `0x2506`, autre assignment et géométries inconnues
-sont refusés, de même qu'un commentaire non vide (la longueur primaire/UUID
-sort alors de cette géométrie fixe). La lecture multi-règle §8.1 et les
-commentaires §8.3 n'élargissent pas ce writer. Le corps
-opaque n'est ni interprété ni normalisé; aucun UUID de survivant régénéré.
+Refuser les plages, les ancres musicales, les autres affectations, les banques plus riches et la variante importée sans `0x2506`. Les octets opaques et les UUID des survivants ne sont pas régénérés.
 
 Si des points restent : `[UInt32(len(keep)), *keep, trailer8]`; sinon
 `[UInt32(0) + trailer8]`, brut12, en **conservant les huit octets** plutôt que
@@ -1219,7 +1336,7 @@ refusé. Puis remplacer les items de la règle et affecter les métadonnées pr�
 rechercher le marker par timestamp/nom dans la table brute. Aucun fichier écrit
 par delete_marker, pas de save implicite ni modification audio/piste/média.
 
-Comparaison native non vide/vide et survivants corroborée, six cycles API des
+Profil historique à une propriété sans commentaire : comparaison native non vide/vide et survivants corroborée, six cycles API des
 trois oracles exacts; sorties API et tests de références construites vérifiés.
 **Ouverture/lecture/save/réouverture des deux sorties API confirmées.**
 Les sauvegardes natives conservent les survivants exacts et passent les cycles
@@ -1227,147 +1344,92 @@ API/compositions de suppression des derniers points; étape31 clôturée.
 Preuves et divergences natives opaques : annexe A.34. Pas de support publié
 sur la seule base d'un rechargement par l'API.
 
-### 8.3 Commentaires de markers ponctuels legacy — non publiés, validés dans Pro Tools
+### 8.3 Commentaires de points et nombre de propriétés
 
-Une paire native corrobore deux champs UTF-8 préfixés UInt32LE. Noter `N` la
-longueur en octets du nom et `C` celle du commentaire. Le modèle est un `0x2077`
-type0x12, exactement sept items : brut primaire, `0x2506` type3/brut8, brut
-secondaire, deux `0x4826` type1/brut7 chacun, `0x4827` type1/brut28, assignment
-brut8 avec UInt32 réservé zéro. Aucun scan de signature dans un brut.
+`_decode_point_comment()` décode les deux copies UTF-8. Ordre dans `0x2077/0x12` : brut primaire, `K` blocs `0x2506/3` (8 octets chacun), brut secondaire, deux `0x4826/1` (7 octets chacun), un `0x4827/1` (28 octets), affectation finale de 8 octets. Chaque enfant n’a qu’un segment brut. Les deux timestamps signés doivent être égaux et non négatifs. En lecture, le UInt32 à +2 est l’un de `0x0903, 0x080f, 0x0901, 0x0101, 0x0103`; le premier UInt32 de l’affectation vaut 0 ou 1. Le filtre de règle (§8.1) exige en plus 0 et un ordinal reconnu.
 
-| Champ | Offset / géométrie |
+Soit `N` la taille UTF-8 du nom, `M = 26 + N` le début de la zone après les timestamps, `C` la taille UTF-8 du commentaire. Les compteurs et longueurs sont des UInt32 LE.
+
+| Champ | Offset et invariant |
 |---|---|
-| Primaire : nom et deux timestamps | En-tête §8; `03 09 00 00` à+2; timestamps non négatifs et égaux. |
-| Primaire : longueur du commentaire UInt32LE | `26 + N + 60`, soit **+60 après les deux timestamps**. |
-| Primaire : texte UTF-8 | `30 + N + 60`, exactement `C` octets. Taille totale du brut `136 + N + C`;46 octets opaques après le texte. |
-| Secondaire : réservé | Quatre zéros à+0. |
-| Secondaire : longueur du commentaire UInt32LE | +4, doit égaler `C`. |
-| Secondaire : texte UTF-8 | +8, exactement `C` octets; doit être byte-identique à la copie primaire. |
-| Secondaire : enveloppe suivant le texte | Treize zéros, `ff ff`, UUID opaque16, douze `ff`. Taille totale `51 + C`. UUID à `23 + C`. |
+| Nombre de propriétés `K` | Primaire à `M+50`, strictement positif, égal au nombre d’items moins six et aux quatre derniers octets du primaire. |
+| Vecteur de réglages | Après `K` octets, longueur `V` à `M+54+K`, puis `V` octets. |
+| Première copie | Taille `C` à `S = M+58+K+V`, texte à `S+4`. Taille totale du primaire `S+50+C` (46 octets après le texte). |
+| Seconde copie | Préfixe UInt32 à +0 parmi `0,1,2,4`, taille `C` à +4, texte à +8, identique octet par octet. |
+| Enveloppe secondaire | Après le texte : treize zéros, `FF FF`, UUID de 16 octets, douze `FF`. Taille totale `51+C`. |
 
-`_decode_legacy_marker_comment()` exige cette géométrie, contrôle toutes les
-bounds/tailles avant lecture des champs variables, compare les copies puis
-décode UTF-8 strict sans NUL. Il ne requiert pas l'égalité des bytes UI/UUID aux
-valeurs d'une fixture. Une forme compacte, à deux propriétés, un range ou un
-miroir incohérent est une erreur explicite sur opt-in; pas de fallback vers `""`.
-Chaîne réellement vide valide : deux longueurs zéro. Pas de limite artificielle
-0xffff : le champ est UInt32; le test automatisé au-delà de UInt16 ne valide
-pas une éventuelle limite d'interface Pro Tools.
+L’option `include_comments=True` vérifie bornes, géométries et UTF-8 sans NUL, y compris quand les banques de propriétés sont plus grandes que celles du constructeur. Deux longueurs nulles donnent la chaîne vide. Aucun retour vide de substitution pour une forme inconnue. Les sélections, les versions courtes et le profil importé sans propriété ne bénéficient pas de ce décodage.
 
-`add_marker(..., comment=None)` encode le texte avant toute mutation. Sur son
-prototype legacy, il remplace les deux champs longueur+texte, conserve tous
-les préfixes/suffixes opaques et le nouvel UUID déjà préparé, puis valide le
-marqueur complet avant effacement des offsets et préparation du drapeau de
-population. Texte vide/None garde les anciens payloads. Aucun save implicite,
-aucune modification de commentaire existant, aucune extension de suppression.
+`add_marker()` écrit `V=1`, une valeur nulle et `K` octets de réglages nuls. Pour `K=1`, `S=M+60`, taille primaire `136+N+C`, UInt16 juste avant le compteur final `0x15`. Pour `K=2`, `S=M+61`, taille `137+N+C`, UInt16 `0x11`. L’UUID du secondaire est à `23+C`. Le parseur protège les deux plages brutes lorsqu'il retrouve exactement `K` blocs sérialisés de 17 octets et le premier bloc de couleur à la frontière calculée. Aucune édition du texte d’un point existant.
 
-La paire native avant/après donne `C=42`, croissance primaire et secondaire
-de42 octets chacun; préfixes/suffixes intacts sauf UUID secondaire régénéré par
-Pro Tools. D'autres racines opaques changent pendant ce save natif : elles ne
-sont pas attribuées au commentaire ni normalisées par le writer. Reconstruction
-API du marker identique à l'oracle, sauf son UUID frais; deux cycles exacts par
-oracle et sortie API. Treize régressions ajoutées, suite617 réussie avec -W error.
-**Ouverture/affichage exact du commentaire/save/réouverture de la sortie API
-confirmés par l'utilisateur**. La sauvegarde native conserve les deux points,
-les commentaires vide/Unicode et les deux timestamps égaux de chaque point.
-Elle garde un `0x2506` par marker. Une quatorzième régression native optionnelle
-vérifie cette sauvegarde, ses métadonnées et deux cycles API byte-identiques;
-suite complète618 tests réussis. Le profil moderne du contributeur utilise un autre offset (+61)
-et n'est pas assimilé à ce profil validé par comparaison.
+**Preuves.** Le point à une propriété et son commentaire Unicode ont été ouverts, sauvegardés et rouverts dans Pro Tools. La comparaison native confirme la croissance des deux bruts de `C` octets et la conservation des timestamps. La reconstruction à deux propriétés est testée contre une empreinte de référence après neutralisation de l’UUID et par cycles API. Ni la taille d’interface maximale ni toutes les versions d’import ne sont établies par ces tests.
 
-## 9. Clip Gain statique
+### 8.4 Couleur primaire
 
-### 9.1 Profil historique entièrement statique
+`get_marker_color(index)` et `set_marker_color(index, color)` ciblent un index entier unique dans `1..65535` sur les règles reconnues. Dans `0x2077/0x12`, exiger les deux enfants directs `0x4826/1` à sept octets en positions −4 et −3, suivis de `0x4827`. Première couleur active : `01 | R UInt16 LE | G UInt16 LE | B UInt16 LE`. Retour du lecteur : tuple des octets hauts, offsets 2, 4 et 6.
 
-Le writer exige une racine `0x2637` plate unique; dans le profil entièrement statique :
+Le setter accepte une liste ou un tuple RGB d'entiers non booléens 0..255 (composantes décalées de huit bits, octets bas nuls) ou un `bytes`/`bytearray` natif de sept octets commençant par 01. Il retourne les sept octets écrits. Pour préserver des octets bas non nuls, utiliser la forme native. Aucune modification de la couleur secondaire, du commentaire, de l’affectation ou du nombre de marqueurs.
+
+## 9. Clip Gain statique et enveloppes
+
+### 9.1 Structure du dictionnaire `0x2637`
+
+Une seule racine de type 1, payload plat : compteur UInt32 LE de **records**, puis ce nombre exact de records, sans queue. Un record décrit le gain d'une ou plusieurs **définitions** audio, pas d'une occurrence particulière. Les points d'un même record ne sont pas des records indépendants.
+
+| Offset dans le record | Type LE | Valeur |
+|---|---|---|
+| +0 | 4 octets | `01 46 01 00` |
+| +4 | UInt32 | `14 + 8 × N` octets après ce champ |
+| +8 | UInt16 | 0 |
+| +10 | UInt32 | Nombre de nœuds N, de 1 à 65 536 |
+| +14 | UInt16 | 4 |
+| +16 | UInt16 | N − 1 segments |
+| +18 | UInt32 | 0 à la création; exceptions statiques à conserver |
+| +22 | N × 8 octets | Paires `(source_sample UInt32, db Float32)` |
+
+Longueur totale : `8 + taille déclarée = 22 + 8 × N`, sans terminateur. Avancer par longueurs depuis +4 du dictionnaire, sans chercher de signature dans les valeurs. Pour N = 1, le record statique mesure 30 octets, position 0 à +22, valeur à +26. Certains statiques natifs ont quatre octets non nuls à +18 : lecture autorisée, sans interprétation. En écriture chaque champ non nul doit être rattaché à des définitions dont **chaque** décalage source est au moins égal à cet UInt32. C'est une borne observée, pas une interprétation du champ. Ne changer que le Float32 d'un tel statique (ou de sa copie), jamais ses 26 premiers octets. Ne pas le convertir en enveloppe. Les autres records restent éditables. Pour N > 1, +18 doit toujours être nul.
+
+### 9.2 Liens dans un dictionnaire statique ou mixte
+
+`_validated_clip_gain_links()` valide le compteur de la racine unique `0x262a/1` et, sur le profil éditable, chaque définition `0x2629/11`, y compris hors timeline. Il faut un seul enfant direct `0x2628` plat de type 4 ou de type 5 compact. En notant `a = 4 + longueur_UTF8_du_nom`, `f` les flags UInt16 à a, `l, r, e` les trois octets à a+2..a+4, le début du suffixe est :
 
 ```text
-point_count UInt32 LE | point 0 (30 octets) | ... | point N-1
+s = a + 5 + (f >> 12) + (l >> 4) + (l & 15) + (r >> 4) + (r & 15) + e
 ```
 
-Chaque point contient les 26 octets de métadonnées vérifiés ci-dessous et une valeur Float32 LE finie aux octets `26..29`. La taille du payload entièrement statique est exactement `4 + 30 × point_count`. Le nouveau validateur `_validated_clip_gain_dictionary()` vérifie chaque record, pas seulement cette taille totale.
+Le profil audio doit être décodable (§5.1), `e` vaut 0 ou 8. En type 4, il reste **exactement 39 octets** depuis s, avec `FE FF` à s et deux zéros à la fin. L'index Int32 LE est à s+33 : l'équivalence avec `len(payload)−6` dépend de ces contrôles; elle ne doit pas être appliquée à un autre type ou à une queue UUID. Seuls −1 et les index existants sont valides.
 
-Dans chaque `0x2628`, l'index signé Int32 à `len(payload)-6` vaut `-1` sans Clip Gain ou référence un point existant. Tous les index de toutes les définitions sont validés avant écriture.
+En type 5 compact, `f = r = e = 0`, il reste 55 octets : `FE FF 00 00 00 00 FF FF 04 00 04 00`, 21 zéros, index à s+33, deux zéros puis 16 octets d'identité à s+39. L'index est donc à **−22**, pas à −6. Valider les records de 48 et 104 octets (§5) : `FF` à +22 du premier, identité non nulle de +23 à +38 égale au suffixe, index média à +0 recopié à +96 du second. La lecture et l'édition de gain utilisent ce lien; aucune extension implicite au split, au trim ou à l'édition de Sync Points.
 
-`set_clip_gain()` :
+**Ancien profil, lecture implicite seulement.** Exiger un dictionnaire vide, des définitions exclusivement `0x2629/6 → 0x2628/2`, `l` = 20 ou 30 hex, `r` = 00, 33 ou 44 hex, `e` = 0 ou 8. Après les champs variables, exactement 37 octets : même préfixe de 12 octets que le type 5, huit zéros, douze octets nuls ou magic 42 + identité corroborée par le mixeur, zéro puis `ff ff ff ff`. Le gain vaut alors 0 dB implicite. Pas de terminaison UInt16 après l'index, pas de lecture d'un index positif ni d'écriture sur cette variante.
 
-- Cible une définition de clip au nom unique; toutes ses occurrences partagent donc le gain statique.
-- Accepte, sauf les booléens, toute valeur convertible par `float()` vers un réel fini, ainsi que `-math.inf`, `"-inf"` ou `"-infinity"`; `NaN` et `+inf` sont rejetés.
-- Remplace `-inf` par la sentinelle Pro Tools Float32 `-290.2105712890625`, octets LE `f4 1a 91 c3`.
-- Si l'index vaut `-1`, ajoute un point avec les 26 octets de métadonnées `01 46 01 00 16 00 00 00 00 00 01 00 00 00 04 00 00 00 00 00 00 00 00 00 00 00`.
-- Si plusieurs définitions partagent le point, clone les 30 octets et relie uniquement la cible au nouvel index.
-- Sinon, remplace uniquement les quatre octets Float32 du point existant.
-- Le retour est l'index du point global finalement lié à la définition.
+### 9.3 Partage et remplacement
 
-Le header statique est exactement la séquence de 26 octets de création ci-dessus; il porte magic `01 46 01 00`, taille UInt32 0x16, padding nul, un nœud, flags `04 00`, zéro segment, réservé nul et position relative zéro. Headers non vérifiés et anciennes valeurs non finies sont désormais refusés avant mutation, y compris dans un autre record non ciblé.
+Le lecteur et les deux éditeurs acceptent `clip_id=` en argument nommé facultatif. C'est l'ordinal Audio dans `0x262a`, pas l'index de gain, le média ou le groupe. Le nom reste obligatoire et doit correspondre à cette définition. Sans ID, il doit être unique. Les deux éditeurs ciblent une définition audio éditable dans un PTX little-endian. Ils valident le dictionnaire et tous les liens avant mutation. Un même clip placé plusieurs fois conserve un gain commun à toutes ses occurrences.
 
-Séquences Float32 LE de référence :
+- Record déjà identique : retourner son index sans modifier de payload, même en cas de partage.
+- Non partagé : remplacer le record à son index en préservant les autres octets; sa longueur peut changer pour une courbe.
+- Partagé entre définitions : ajouter le nouveau record en fin de dictionnaire et relier **seulement** la cible. Conserver l'ancien record et les autres index.
 
-| Valeur | Octets LE | UInt32 équivalent |
-|---:|---|---:|
-| `0.0` | `00 00 00 00` | `0x00000000` |
-| `-10.0` | `00 00 20 c1` | `0xc1200000` |
-| `+6.0` | `00 00 c0 40` | `0x40c00000` |
-| sentinelle `-inf` | `f4 1a 91 c3` | `0xc3911af4` |
+L'index retourné tient sur Int32 signé. Le dictionnaire doit tenir dans le bloc PTX. Pas de compactage, purge ni sauvegarde implicite. Une sauvegarde native peut réordonner les records : comparer les gains par définition, pas les anciens ordinaux.
 
-L'édition des enveloppes/breakpoints de Clip Gain n'est pas prise en charge.
+### 9.4 Premier gain et valeur statique
 
-### 9.2 Dictionnaire mixte — modification non partagée validée, non publiée
+Un lien −1 signifie un gain implicite de 0 dB à la position source 0, et non un record partagé. Une attribution explicite ajoute un record, incrémente le compteur et lie la cible à l'ancien compteur, même pour 0 dB. L'absence du dictionnaire n'est pas assimilée à un lien −1.
 
-Un dictionnaire mixte contient des records statiques et les seuls profils d'enveloppe explicitement vérifiés, dans un ordre quelconque et avec un nombre variable de records. L'API utilise le compteur et les index de la session courante; elle ne suppose ni quatre records ni trois statiques. Une sauvegarde Pro Tools peut réordonner/compacter les records et réassigner les index. Comparer alors les liens de définition, pas d'anciens ordinaux; le writer API conserve l'ordre/index existants hors ajout/clonage explicite. Exemples : annexe A (§9.2).
+`set_clip_gain(clip_name, float_gain_db)` crée ou remplace uniquement un statique. Il accepte un réel convertible en Float32 fini (hors booléens), ou −∞, notamment `"-inf"` et `"-infinity"`. L'encodage historique de −∞ est `f4 1a 91 c3` (Float32 LE). Il ne définit pas une traduction universelle des valeurs natives. NaN et +∞ sont refusés. Une cible d'enveloppe est refusée, même si le dictionnaire contient d'autres statiques.
 
-Chaque record commence par magic `01 46 01 00` puis taille UInt32 LE à +4. Sa longueur totale est **8 + taille déclarée**, contrairement au payload Volume de §10. Le parseur commence à +4 du dictionnaire, avance strictement par ces tailles, lit exactement count records et exige la fin exacte du payload. Aucun padding, aucun scan/find de signature et aucun recours à un stride de 30 sur un dictionnaire mixte. Une signature présente dans une valeur de nœud ne crée pas de record.
+### 9.5 Coordonnées et conservation des enveloppes
 
-| Champ dans un record | Statique vérifié | Enveloppe conservable vérifiée |
-|---|---:|---:|
-| Taille totale / UInt32 à +4 | 30 / 0x16 | 54 / 0x2e |
-| Padding +8..+9 | zéro | zéro |
-| Nombre de nœuds UInt32 +10 | 1 | 4 |
-| Flags UInt16 +14 | 4 | 4 |
-| Segments UInt32 +16 | 0 | 3 |
-| Réservé UInt16 +20 | zéro | zéro |
-| Paires à +22, chacune 8 octets | position UInt32 0, gain Float32 | quatre positions UInt32/gains Float32 |
+La première position vaut zéro, les suivantes croissent strictement. Les positions sont en **échantillons du média source**. Déplacer le clip ou en rogner le début ne rebase pas les points. Un point peut ainsi précéder la portion audible. Un sous-clip ou un fragment créé en conservant la même source hérite du lien; une édition ultérieure applique §9.3.
 
-L'enveloppe exige une première position relative zéro, des positions strictement croissantes et des valeurs finies. Aucun terminateur après les paires. Son header exact de 22 octets est `01 46 01 00 2e 00 00 00 00 00 04 00 00 00 04 00 03 00 00 00 00 00`. Le second profil conservable, trois nœuds/0x26, est décrit en §9.5. Les autres tailles inconnues (notamment 0x1e/deux nœuds et 0x36/cinq nœuds) sont refusées par `NotImplementedError`; les incohérences/troncatures/valeurs non finies par `ValueError`.
+Pour 2, 3, 4 et 5 nœuds, les tailles déclarées sont respectivement `0x1e`, `0x26`, `0x2e`, `0x36`. Les exemples natifs corroborent le schéma, sans imposer leurs positions ni leurs valeurs aux autres sessions. Les essais antérieurs de conservation des enveloppes lors d'éditions statiques sont détaillés en annexe A.
 
-`set_clip_gain()` valide tous les records et tous les index de toutes les définitions avant la mutation. Dans le cas d'un point statique existant non partagé, il remplace sa valeur Float32 à `record_offset+26` et conserve count, ordre, autres records et tous les index. La cible d'enveloppe est refusée sans mutation. Le cas partagé fait l'objet de §9.3, l'ajout d'un premier point (index -1) de §9.4. Le profil entièrement statique de 9.1 conserve ajout/clonage; aucune normalisation vers un autre profil.
+### 9.6 Lecture et édition explicite de courbes
 
-Les positions de nœuds sont relatives au clip; les valeurs Float32 observées doivent être préservées exactement, sans les arrondir vers les valeurs nominales d'une consigne de test. Les positions/timecodes et gains concrets d'une courbe de référence ne sont pas des valeurs obligatoires du profil. Voir annexe A (§9.2).
+`get_clip_gain_automation(clip_name)` renvoie une liste de mappings `{source_sample, db}`. Les dB exposés sont les Float32 bruts : ni arrondi nominal, ni écrêtage aux bornes d'affichage. Des valeurs enregistrées de −183 et +177 dB ont été observées pour des affichages respectifs de −∞ et +36 dB. Ce n'est pas une table de conversion.
 
-La modification statique non partagée avec conservation de l'enveloppe est validée dans Pro Tools. Aucune détection UUID moderne ni édition d'enveloppe n'est ajoutée; les différences de métadonnées de sauvegarde native restent opaques.
-
-### 9.3 Clonage d'un point partagé mixte — validé, non publié
-
-Le contrôle de partage porte sur **toutes les définitions de clips**, pas seulement les occurrences visibles. Si plusieurs définitions référencent le même point statique existant, le chemin de clonage de 9.1 est réutilisé :
-
-1. Copier le record statique complet de 30 octets depuis l'offset borné de §9.2 (pas `4 + 30 × index` dans un dictionnaire mixte).
-2. Remplacer uniquement son Float32 +26..+29 dans la copie.
-3. Ajouter cette copie à la fin du dictionnaire et incrémenter le count UInt32.
-4. Relier seulement la définition cible au nouvel ordinal (ancien count), dans son index Int32 historique à -6.
-
-Ancien point, ordre/bytes de tous les records existants, index de toutes les autres définitions et enveloppe restent intacts. Prévalidation/préparation complète avant affectations. L'index ajouté est borné par Int32 signé comme dans 9.1. Une cible devenue non partagée est ensuite modifiée en place, sans re-clonage ni accroissement du count. Aucun nouvel enfant PTBlock/pointeur individuel pour le record, puisque `0x2637` reste un payload brut; la sauvegarde relocalise les pointeurs standards après la croissance du bloc.
-
-La validation du clonage partagé combine une référence native et une condition de partage construite explicitement; elle n'est pas présentée comme une nouvelle paire native avant/après. Les noms, gains, compteurs et index de ce montage sont des données d'essai uniquement (annexe A, §9.3).
-
-Le clonage partagé est validé dans Pro Tools. Le compactage/réordonnancement effectué à la sauvegarde native n'est pas reproduit comme normalisation par l'API. Les gains restent reliés par définition; les enveloppes restent byte-identiques.
-
-### 9.4 Premier point statique mixte — ouverture/sauvegarde native validées
-
-Pour une cible d'index historique -1 dans un dictionnaire mixte vérifié, le writer réutilise l'ajout de 9.1 : créer le point statique de 30 octets avec ses 26 octets de métadonnées vérifiées et la valeur Float32 validée; l'ajouter à la fin, incrémenter le count et relier seulement la cible à l'ancien count. Toutes les définitions et tous les records sont prévalidés, y compris les entrées non ciblées. Aucun réordonnancement ou retrait de record, aucun effet sur l'enveloppe.
-
-Plusieurs index -1 ne représentent pas un partage de point : la branche d'ajout prime sur le comptage de références identiques, et les autres -1 restent inchangés. Une seconde attribution à la même cible modifie son nouveau point en place, sans allocation supplémentaire. Limite Int32 signé inchangée. Les cibles d'enveloppe restent refusées, de même que les tailles de records non vérifiées; aucune édition de breakpoints ni détection UUID nouvelle.
-
-L'ajout initial dans un dictionnaire mixte est validé par ouverture/sauvegarde Pro Tools depuis une condition d'absence construite sur référence native. Cette preuve ne transforme ni un nom de clip, ni la valeur choisie de gain, ni le compteur du montage en précondition. Le writer ne normalise pas le dictionnaire selon sa sauvegarde native. Détails : annexe A (§9.4).
-
-### 9.5 Enveloppe trois nœuds conservable — validée dans Pro Tools
-
-Le second profil d'enveloppe conservable contient **trois nœuds**, dans un record de **46 octets** dont la taille déclarée est **0x26**. Sa taille/arité sont des contraintes du profil; le nombre total de records du dictionnaire, les index associés, les positions/gains des nœuds et les noms des clips ne sont pas fixés par l'exemple natif. Validation : annexe A (§9.5).
-
-Header exact de 22 octets : `01 46 01 00 26 00 00 00 00 00 03 00 00 00 04 00 02 00 00 00 00 00`. Padding +8 nul, count UInt32 +10 = 3, flags UInt16 +14 = 4, segments UInt32 +16 = 2, réservé UInt16 +20 nul. Trois paires `[position UInt32, valeur Float32]` à +22/+30/+38; pas de terminateur. La première position vaut zéro; les suivantes sont strictement croissantes, et toutes les valeurs sont finies selon §9.2. Les positions et valeurs sont conservées exactement, pas remplacées par celles d'une fixture.
-
-Le validateur sélectionne uniquement les deux profils d'enveloppe explicitement corroborés : **0x26→3** et **0x2e→4**, avec leurs headers complets. Il n'infère pas le nombre de nœuds d'une taille inconnue et n'accepte pas un autre header de même longueur. La marche bornée par `8 + size`, le compteur exact et l'épuisement sans octets restants sont inchangés. Les tailles deux/cinq nœuds restent refusées; aucune recherche globale de magic ni queue UUID heuristique.
-
-Le writer statique applique les mêmes règles : Float32 +26 d'un statique non partagé, clonage selon §9.3 et ajout pour index -1 selon §9.4. **Une cible d'enveloppe reste toujours refusée** : aucune création/édition de courbe. La conservation des trois nœuds pendant une modification statique indépendante est validée dans Pro Tools; les sauvegardes natives peuvent réordonner les records sans changer les liens/gains. Aucune normalisation native n'est transposée au writer. Preuves : annexe A (§9.5).
+`set_clip_gain_automation(clip_name, nodes)` remplace tout le record, y compris pour une transition statique ↔ courbe. Entrées : mappings avec exactement ces deux clés ou paires `(source_sample, db)`. Positions entières UInt32 et valeurs convertibles en Float32 fini, hors booléens et sans sentinelle ±∞. Le writer prépare tous les nœuds avant mutation et applique §9.3–9.4. Pas d'édition du profil Sync Point en lecture seule (§5.1). Les sorties à deux et cinq nœuds ont été validées antérieurement dans Pro Tools; les sauvegardes reçues conservent les positions source et les Float32.
 
 ## 10. Automation de volume et panoramique
 
@@ -1379,17 +1441,18 @@ Les playlists doivent être explicitement nommées; un appel préalable à
 `fill_anonymous_playlist_names()` (§4.1.9) peut matérialiser les noms sur le
 profil corroboré. La composition AAF mono passe les tests d'identité/ciblage,
 cycles exacts et restauration entière; son ciblage et sa sauvegarde réelle
-Pro Tools sont validés (annexe A.39). Le writer historique suivant conserve son contrat distinct :
-aucun élargissement implicite aux sessions anonymes/stéréo ni aux profils AAF
+Pro Tools sont validés (annexe A.39). Le writer à l'unité conserve un contrat distinct :
+le nom doit figurer dans les playlists quand elles existent. Les profils anonymes ou AAF
 arbitraires n'est annoncé.
 
 La cible du writer historique `add_volume_node()` est une définition `0x261c` :
 
-- Chaque définition doit contenir exactement un `0x2619`; son payload est `[name_len UInt32][name UTF-8]`.
-- Le nom visible validé de `0x1052` a priorité et est associé par ordinal aux `0x261c`; cette association exige le même nombre de pistes visibles et de définitions.
-- Si aucun nom visible ne correspond, un nom interne `0x2619` unique sert de repli.
-- La cible doit contenir exactement un `0x260d`.
-- La première occurrence `0x260a` directement enfant de ce `0x260d` est la playlist de volume. Une occurrence imbriquée, notamment sous `0x260c`, ne la remplace pas.
+- Si `0x2624` existe, résoudre le nom exact de la piste Audio par la clé `0x210b ↔ 0x2619` de §10.14. Le rang de playlist et le nom interne ne remplacent jamais une identité manquante ou ambiguë.
+- Sans `0x2624`, uniquement pour les `0x261c` racine du profil direct historique : chaque définition contient un seul `0x2619`, `[name_len UInt32][name UTF-8]`. Le nom visible unique de `0x1052` a priorité et exige autant de playlists que de définitions. Le nom interne unique ne sert de repli que dans ce profil.
+- Avec la table de dix Sends, isoler l'état principal à l'item 3 (§10.14). Profil `0x261c/6 → 0x261b/15 → 0x260d/6`, 13 ou 15 items. Le préfixe ci-dessous est identique jusqu'au second `0x260a`, puis `01 | 0x260a` au lieu de `00`.
+- Sans table de Sends, le conteneur `0x260d` doit être unique. Si la piste a un propriétaire direct `0x261b`, il doit être unique et contenir directement cet état. Le préfixe des enfants et octets bruts de l'état doit être : `0x1029 | 01 00 | 0x260e | 01 | 0x260a (Volume) | 01 | 0x260a | 00`. Une lane manquante ne doit pas promouvoir sa voisine, même quand les payloads se ressemblent.
+- Sans ce propriétaire, seul le profil historique à état direct et une unique lane directe `0x260a` est accepté. Un enfant imbriqué, notamment sous `0x260c`, n'est jamais substitué à la lane principale.
+- La vérification du payload et sa sérialisation sont communes à `set_volume_automation()`; la résolution de piste et l'interface timecode de `add_volume_node()` restent distinctes.
 
 Payload plat `0x260a` :
 
@@ -1398,8 +1461,8 @@ Payload plat `0x260a` :
 | `+0` | 4 | Identifiant exact `01 46 01 00`. |
 | `+4` | 4 | Taille déclarée = `len(payload)-10`. |
 | `+8` | 2 | Padding nul. |
-| `+10` | 4 | Nombre de nœuds UInt32. |
-| `+14` | 8 | Flags. Le UInt32 à `+16` est le nombre de segments, soit `max(0, nodes-1)`. |
+| `+10` | 4 | Nombre de nœuds UInt32 (au moins un). |
+| `+14` | 8 | `02 00`, nombre de segments UInt32 à `+16` égal à `N−1`, puis `00 00`. |
 | `+22` | `6 × N` | Nœuds triés. |
 | fin | 2 | Terminateur nul. |
 
@@ -1407,7 +1470,7 @@ Chaque nœud est `[timestamp UInt32][valeur Int16]`. La valeur est en déci-dB. 
 
 `add_volume_node()` exige un timestamp `0..2^32-1` et, sauf pour les booléens, une valeur convertible par `float()` puis finie, dont le `round()` Python de `db × 10` tient sur Int16 (`-32768..32767`). Il reconstruit la taille, le compteur de nœuds, le compteur de segments et le terminateur. Il ne supprime aucun nœud, ne touche aucune autre automation et retourne le nombre total de nœuds après écriture.
 
-### 10.1 Lecture seule du profil mono nommé (`get_volume_automation`, non publié)
+### 10.1 Lecture seule du profil mono nommé (`get_volume_automation`)
 
 `get_volume_automation(track_name=None)` lit les enveloppes de Volume sans aucune mutation. L'argument facultatif doit être `None` ou un `str` non vide, sans NUL, UTF-8 valide; le nom est exact et sensible à la casse. Sans playlist principale, l'appel non filtré retourne `[]`; une demande nommée inexistante est refusée. Les playlists principales doivent être nommées : les profils anonymes ne sont pas élargis ici. `_validated_anonymous_mono_track_names(N)` est réutilisé pour corroborer noms, ordre, compteurs et identités Audio mono via `0x1015`/`0x2107`/les deux familles `0x251a`/`0x261c`, pas pour autoriser les playlists anonymes. Les noms doivent égaler ceux de la map principale. Aucun fallback par nom interne, nombre seul ou anciens offsets de `self.data`.
 
@@ -1433,11 +1496,11 @@ L'item 4 de cette géométrie est la lane Volume corroborée, sélectionnée par
 
 La lane de Volume doit posséder un seul payload brut. `_decode_verified_mono_volume_payload()` exige au moins 30 octets, identifiant `01 46 01 00`, padding `+8..9` et terminateur nuls, `N >= 1`, longueur `24 + 6*N`, taille `+4 == len(payload)-10`, flags `+14..15 == 02 00`, réservé `+20..21 == 00 00`, segments `+16 == N-1`, timestamps UInt32 strictement croissants/uniques. Chaque point lu est `[UInt32LE sample][Int16LE valeur]`; `db = valeur / 10.0`, timecode calculé par `TimecodeEngine` courant. Toutes les lanes Volume du profil sont validées **avant** le filtre et le retour; aucune enveloppe tronquée/partielle ni `ok=False` de récupération n'est retournée.
 
-Résultat frais, une entrée par piste lue dans l'ordre des slots : `{"track": nom, "ordinal": index_zero_based, "ok": True, "reason": "", "node_count": N, "payload_len": taille, "nodes": [{"sample": UInt32, "timecode": label, "db": valeur/10.0}, ...]}`. Un filtre retourne seulement l'entrée exacte, en conservant son ordinal d'origine. Listes/dictionnaires n'exposent aucun objet mutable de l'arbre. Le profil de lecture stéréo est ajouté séparément en 10.3; folders, variantes anonymes/cachées/réordonnées ou layouts alternatifs restent hors portée. Le writer mono non publié est décrit en 10.2 et n'est pas élargi par 10.3.
+Résultat frais, une entrée par piste lue dans l'ordre des slots : `{"track": nom, "ordinal": index_zero_based, "ok": True, "reason": "", "node_count": N, "payload_len": taille, "nodes": [{"sample": UInt32, "timecode": label, "db": valeur/10.0}, ...]}`. Un filtre retourne seulement l'entrée exacte, en conservant son ordinal d'origine. Listes/dictionnaires n'exposent aucun objet mutable de l'arbre. Le profil de lecture stéréo est ajouté séparément en 10.3; folders, variantes anonymes/cachées/réordonnées ou layouts alternatifs restent hors portée. Le writer mono est décrit en 10.2 et n'est pas élargi par 10.3.
 
 Le profil de lecture mono est corroboré par comparaison native. Certains champs opaques `0x1029` peuvent évoluer à la sauvegarde Pro Tools; ils ne sont pas interprétés ni synchronisés comme cache/fader par ce lecteur. Leurs offsets observés et la paire sample/dB figurent en annexe A (§10.1).
 
-### 10.2 Remplacement/fusion — profil mono validé (`set_volume_automation`, non publié)
+### 10.2 Remplacement/fusion — profil mono validé (`set_volume_automation`)
 
 Signature : `set_volume_automation(track_name, nodes, replace=True, ordinal=None)`. Un seul nom exact de piste Audio mono du profil 10.1; `track_name` est une chaîne non vide, sans NUL, UTF-8 valide. `replace` est strictement booléen. L'ordinal facultatif est un entier non booléen >= 0 qui doit correspondre au slot live de cette piste; il ne permet aucun fallback de résolution.
 
@@ -1449,7 +1512,7 @@ Validation de **toutes** les enveloppes existantes par `_validated_mono_volume_l
 
 Le remplacement/fusion mono de ce profil est validé par ouverture/sauvegarde/réouverture Pro Tools. Seule l'enveloppe cible est modifiée; les évolutions opaques `0x1029` de la sauvegarde native ne sont pas reproduites par l'API. `add_volume_node()` reste inchangé. Détails et contrôles d'atomicité : annexe A (§10.2).
 
-### 10.3 Lecture du Volume Audio stéréo (`get_volume_automation`, non publié)
+### 10.3 Lecture du Volume Audio stéréo (`get_volume_automation`)
 
 Chaque piste Audio stéréo du profil vérifié possède deux playlists principales de même nom (canaux L/R), mais une seule lane Volume dans son état principal. Le résultat contient une entrée par slot de piste, pas par canal. L'index du premier canal d'une piste est la somme des largeurs des pistes qui la précèdent; il ne faut pas associer une lane à la playlist de même ordinal. Le nombre de pistes, leur position et leurs noms sont variables. Le format public reste celui de §10.1; l'ordinal retourné est celui du slot.
 
@@ -1465,7 +1528,7 @@ Le profil de lecture stéréo est corroboré dans une session mixte avec préser
 
 **Séparation des contrats** : l'écriture stéréo/mixte utilise §10.4. `add_volume_node()`, `get_tracks()`, les lecteurs de timeline, le resolver anonyme et le routing gardent leurs propres profils; l'élargissement du Volume ne leur est pas transmis automatiquement. Le lecteur Pan indépendant est décrit en §10.5. Pistes non Audio, largeurs >2, profils cachés/réordonnés/anonymes et états multi-lanes alternatifs restent hors de ce profil Volume.
 
-### 10.4 Remplacement/fusion stéréo/mixte — validé dans Pro Tools, non publié
+### 10.4 Remplacement/fusion stéréo/mixte — validé dans Pro Tools
 
 Même méthode publique/signature/règles de points que 10.2. Seul le resolver cible change : `set_volume_automation()` appelle désormais `_validated_named_audio_volume_lanes()` décrit en 10.3, pas `_validated_mono_volume_lanes()` directement. Toutes les identités/largeurs/index de playlists/ordinaux de slots, tous les états et toutes les enveloppes existantes doivent être valides **avant** les entrées et la seule affectation au payload cible. Profil stéréo inconnu ou enveloppe invalide d'une autre piste refusés même en remplacement complet. Aucun fallback par compteur, GUID périmé ou anciens offsets.
 
@@ -1475,7 +1538,7 @@ Le profil d'écriture stéréo/mixte est validé dans Pro Tools, avec préservat
 
 Les modifications opaques `0x1029` effectuées par Pro Tools à la sauvegarde ne sont pas des règles de synchronisation ajoutées au writer. Le profil mono de §10.2 demeure pris en charge; aucun writer multi-cible ou éditeur d'automation général n'est revendiqué.
 
-### 10.5 Lecture du Pan principal statique mono — non publiée, paire native corroborée
+### 10.5 Lecture du Pan principal statique mono — paire native corroborée
 
 Signature : `get_track_pan(track_name)`. Nom exact `str` non vide/NUL et UTF-8
 valide. Retour entier signé **-100..100** (-50 = L50, 0 = centre), ou `None`
@@ -1515,7 +1578,7 @@ Les champs d'état UI `0x1029` ne sont ni une source de valeur Pan ni une cible 
 
 Le profil de lecture statique mono est corroboré nativement et testé sans mutation. Les tests incluent une piste mono après des témoins stéréo et la distinction entre pan absent et pan centré; voir annexe A (§10.5). Les contrats distincts d'écriture mono et de lecture gauche/droite sont décrits en §10.6 et §10.7; ces méthodes statiques refusent l'automation de la cible, pas celle des autres pistes au schéma déjà pris en charge; lecteur de courbe mono distinct en §10.9.
 
-### 10.6 Écriture du Pan principal statique mono — non publiée, validée dans Pro Tools
+### 10.6 Écriture du Pan principal statique mono — validée dans Pro Tools
 
 Signature : `set_track_pan(track_name, left, right=None)`. `left` doit être
 un entier non booléen dans **-100..100** (-50 = L50); les floats/chaînes
@@ -1543,7 +1606,7 @@ pour toutes les géométries d'état. Automation de la cible, profils anonymes,
 cachés/réordonnés, non Audio et états inconnus restent exclus. Preuves et
 données de validation : annexe A.27.
 
-### 10.7 Lecture du Pan principal statique gauche/droite — non publiée, paire native corroborée
+### 10.7 Lecture du Pan principal statique gauche/droite — paire native corroborée
 
 Signature : `get_track_pan_lr(track_name)`. Nom exact non vide/NUL et UTF-8
 valide, validé par `_validate_pan_track_name()` partagé avec §10.5/10.6.
@@ -1582,7 +1645,7 @@ selon §10.11, décodées avec `allow_automation=True` et conservées intactes.
 Les deux lanes de la cible stéréo restent obligatoirement statiques; une
 autre lane malformée ou absente bloque toujours ce lecteur, même ciblant une mono.
 
-### 10.8 Écriture du Pan principal statique stéréo — non publiée, validée dans Pro Tools
+### 10.8 Écriture du Pan principal statique stéréo — validée dans Pro Tools
 
 Même signature publique `set_track_pan(track_name, left, right=None)`.
 La branche stéréo exige deux lanes existantes au profil complet §10.7.
@@ -1627,7 +1690,7 @@ et 127 skips explicites sans fixtures privées, syntaxe Python 3.8 de 57 fichier
 et Pyflakes propres. Aucun site `raise` ajouté/supprimé : le catalogue §13
 conserve ses 984 sites, avec la portée des refus Pan statiques mise à jour.
 
-### 10.9 Lecture d'automation du Pan principal mono — non publiée, paire native corroborée
+### 10.9 Lecture d'automation du Pan principal mono — paire native corroborée
 
 Signature : `get_pan_automation(track_name, right=False)`. Nom exact non
 vide/NUL et UTF-8 valide selon `_validate_pan_track_name()`. right exige
@@ -1672,7 +1735,7 @@ mono §10.10 après validation du nom par l'appelant. Le même resolver couvre
 désormais la lecture stéréo §10.11 et l'écriture stéréo §10.12; l'ancien
 paramètre privé allow_stereo a été retiré après validation native.
 
-### 10.10 Remplacement d'automation Pan principal mono — non publié, validé dans Pro Tools
+### 10.10 Remplacement d'automation Pan principal mono — validé dans Pro Tools
 
 Signature : `set_pan_automation(track_name, nodes, right=False)`. Même
 contrat de nom et de cible mono que §10.9; right booléen False obligatoire.
@@ -1711,7 +1774,7 @@ positions réellement éditées du save natif conservées exactement en cycles
 et compositions. Preuves : annexe A.31. Lecture et écriture stéréo sont
 corroborées séparément en §10.11 et §10.12.
 
-### 10.11 Lecture d'automation Pan principal stéréo — non publiée, paire native corroborée
+### 10.11 Lecture d'automation Pan principal stéréo — paire native corroborée
 
 Même `get_pan_automation(track_name, right=False)`; right booléen strict,
 False sélectionne la gauche d'une stéréo, True la droite. Retour liste
@@ -1748,7 +1811,7 @@ comparaisons natives. Aucune mutation/UI/cache/save/normalisation ni liste
 partielle. Preuves : annexe A.32. Le writer partage désormais cette résolution
 après validation native distincte de §10.12/annexe A.33.
 
-### 10.12 Remplacement d'automation Pan principal stéréo — non publié, validé dans Pro Tools
+### 10.12 Remplacement d'automation Pan principal stéréo — validé dans Pro Tools
 
 `set_pan_automation(track_name, nodes, right=False)` étend §10.10 aux pistes
 Audio stéréo nommées du profil corroboré. right est un booléen strict : False
@@ -1774,6 +1837,149 @@ Preuve native N=3 par canal; N=1 statique natif, autres arités du schéma
 compté couvertes synthétiquement. Pas de généralisation à tout profil PTX.
 Sept régressions supplémentaires; preuves en annexe A.33.
 
+### 10.13 Tempo, mesure et positions musicales — v1.7.0
+
+Les observations de KatzZero (#4, #6 et PR #7) ont servi de point de départ. Les deux cartes sont indépendantes du timecode SMPTE. Horloge musicale : entier LE (UInt40 pour le tempo, UInt64 pour la mesure) valant `1 000 000 000 000 + position_ticks`, à **960 000 ticks par noire**. Les positions sont relatives à l'origine musicale. Une multiplication fixe du nombre d'échantillons par 40 n'est pas une conversion générale.
+
+#### Copies et validation
+
+Les payloads `0x2028` et `0x2029` sont plats. Un octet `5A` dans une position ou une valeur ne démarre pas un enfant. Pour chaque carte, `_musical_map_blocks()` vérifie séparément la racine et l'enfant direct de son conteneur racine.
+
+| Carte | Copie imbriquée (contenu/type) | Copie racine |
+|---|---|---|
+| Tempo | `0x2718/2 → 0x2028/3` | `0x2028/3` |
+| Mesure | `0x2719/1 → 0x2029/1` | `0x2029/1` |
+
+- Lecture : en l'absence de carte et de conteneur, retourner `[]`. Une seule copie complète est lisible, sans exiger les types d'écriture. Un conteneur présent doit avoir exactement un enfant direct du bon contenu. Doublon, payload fragmenté ou copies non identiques : refus, sans choisir une copie arbitrairement.
+- Édition : PTX little-endian à 44,1 ou 48 kHz, **deux** copies plates éditables et identiques aux emplacements et types du tableau. Préparer toutes les lignes, valider les bornes d'horloge et la taille du bloc UInt32, puis modifier les deux copies ensemble. Aucun changement si les données sont identiques. Les setters retournent le nombre de lignes logiques, ne créent pas de carte absente, ne modifient ni le transport, ni le tempo manuel, ni les placements audio. Appeler `save()` séparément.
+
+#### Tempo — `0x2028`
+
+En-tête de 19 octets : ASCII `Tempo`, `02 00`, taille UInt32 à +7 égale à `61N + 4`, compteur UInt32 N > 0 à +11, quatre zéros à +15. Viennent N records de 61 octets, puis cinq octets nuls et la fréquence de la session en Float64 LE. Taille totale `32 + 61N`. La queue de 13 octets est vérifiée, puis conservée. La lecture ne substitue pas 48 000 à une autre fréquence.
+
+| Offset du record | Valeur |
+|---|---|
+| +0..+19 | ASCII `Const`, `01 00 2e 00 00 00`, ASCII `TMS`, `01 00 14 00 00 00` |
+| +21 et +39 | 1 pour le premier record, 0 ensuite |
+| +30..+34 | Horloge musicale UInt40, première position relative 0, suivantes strictement croissantes |
+| +40..+47 | BPM Float64 LE, fini et strictement positif |
+| +48..+51 | Unité métronomique en ticks UInt32 : `00 a6 0e 00` = 960 000 (noire), 240 000 ou 360 000 (conservation à l'écriture). |
+| autres octets | Nuls dans le profil `_TEMPO_RECORD_TEMPLATE` |
+
+`get_tempo_map()` renvoie les champs `{position_ticks, beats, bpm}` et ajoute `beat_length_ticks` seulement si l'unité n'est pas la noire, sans inférer le mode Manual/Conductor. `set_tempo_map(changes)` reçoit une suite non vide de mappings `position_ticks` (entier) et `bpm` (convertible en Float64); pas de booléens. La clé dérivée `beats` est ignorée. L'unité `beat_length_ticks` doit rester identique (960 000 si omise). Si la carte contient une pulsation autre que la noire, reprendre **toutes** les lignes avec les positions et les unités lues : seuls les BPM Float64 à +40 peuvent changer. Si la carte est entièrement à la noire, nombre de lignes et positions sont modifiables. Une rampe est une suite explicite de changements : ni le lecteur ni le writer n'interpolent entre deux extrémités.
+
+#### Mesure — `0x2029`
+
+En-tête de 15 octets : ASCII `Meter`, `02 00`, taille UInt32 à +7 égale à `12 + 52N`, compteur N UInt32 à +11. Suivent **tous** les N records de 36 octets, **puis** N miroirs de 16 octets, puis l'horloge d'origine et trois zéros. Taille totale `23 + 52N`.
+
+- Record : horloge UInt64 à +0, inférieure à `2^62`, `bar`, `numerator`, `denominator` UInt32 aux offsets +8, +12 et +16; queue à +20 : `01 00 03 00 00 00 00 00 02 00 00 00 03 00 00 00`. Le miroir associé vaut `(bar UInt32, 1 UInt32, 0 UInt64)`. Dénominateurs lus : 2, 4, 8 ou 16. Des positions au-delà d'UInt40 sont lisibles. Si `L = numérateur précédent × 4 × 960 000 / dénominateur précédent` et `T = position précédente + Δmesures × L`, exiger `T − L < position ≤ T`. Ceci accepte une dernière mesure écourtée, mais pas une mesure entière absente. L'édition exige `position = T`, x/4 et horloge sur 40 bits.
+- `get_meter_map()` retourne `{position_ticks, bar, numerator, denominator}`. N = 0 est un 4/4 **implicite** à la mesure 1. Relire puis réappliquer ce 4/4 laisse le payload de 23 octets intact.
+- `set_meter_map(changes)` exige les trois entiers non booléens `bar`, `numerator`, `denominator`, avec mesure et numérateur UInt32 positifs et dénominateur 4. Première mesure 1 au tick 0; mesures strictement croissantes. Pour chaque changement, ajouter `écart_de_mesures × numérateur_précédent × 960 000` ticks. La clé facultative `position_ticks` doit égaler cet entier. L'éditeur reconstruit records et miroirs de chaque copie sans toucher à la carte de tempo.
+
+#### Conversions musicales
+
+`beats_to_samples()` additionne les segments traversés à raison de `60 × sample_rate × 960 000 / (BPM × unité_métronomique_en_ticks)` échantillons par noire. Il utilise les fractions exactes des BPM stockés, puis arrondit **une seule fois** au plus proche (égalité vers le haut). Pour un flottant égal à la représentation exacte en Python d'un tick entier divisé par 960 000, la conversion rétablit ce tick; elle ne quantifie pas les autres fractions de tick. `samples_to_beats()` retourne le nombre de noires en flottant. Entrées : int, float ou Fraction finis, non négatifs, hors booléens. Positions en échantillons limitées à UInt64 et **relatives à l'origine musicale**, sans ajout automatique du Session Start.
+
+`bar_beat_to_samples(bar, beat=1)` prend un entier de mesure ≥ 1 et un temps éventuellement fractionnaire dans `[1, numérateur + 1[`. `samples_to_bar_beat()` renvoie `{bar, beat}` : une frontière entière est reconnue si sa conversion directe arrondie redonne le même échantillon entier. Pas de conversion imposée aux ticks d'affichage de Pro Tools. Une unité de temps de mesure vaut `4 / dénominateur` noires; la partie supprimée d'une mesure écourtée n'est pas adressable.
+
+**Preuves et limites.** Les premiers candidats de tempo à une seule copie modifiée ont été ignorés par Pro Tools. Les retours natifs des versions corrigées conservent les 3 changements en paliers et les 76 événements de la rampe dans les deux copies. La sortie de mesure validée antérieurement avait une seule copie modifiée; la sauvegarde native a synchronisé les deux. La reconstruction directe de cette paire par l'éditeur courant est contrôlée automatiquement. Ces essais ne valident ni l'écriture de MIDI ni celle d'autres données de mixage. À 44,1 kHz, la transition de 120 à 140 BPM au tick 3 840 000 et le passage de 4/4 à 3/4 à la mesure 2 reproduisent séparément les deux copies et leurs conteneurs de référence. Les empreintes des blocs de référence sont intégrées aux tests. Les écritures à 44,1 kHz et les modifications de BPM sans changement de pulsation sur les cartes mixtes ont une validation binaire, sans réouverture applicative.
+
+### 10.14 Mixeur — Inserts, courbes de plugins et Sends
+
+Profil little-endian. Les offsets ci-dessous partent du début du **payload**, après le `content_type`. Les chaînes sont préfixées par leur longueur UInt32 en octets, décodées en UTF-8, sans les NUL terminaux. Les slots et index débutent à zéro. Les associations sont directes : ne pas rechercher un autre descripteur du même type dans tous les descendants.
+
+#### Identité des pistes
+
+- `0x2624` : compteur UInt32 puis slots directs. Pour `0x261c/261d/261e`, prendre le propriétaire `0x261b`; pour `0x2621`, le slot lui-même. Un autre type sans `0x2627` ni `0x260d` n'est pas un mixeur pris en charge. L'ordinal `track_index` compte tous les slots, pas seulement les pistes Audio.
+- Chemin `propriétaire → 0x102d → 0x2619` : dernier segment brut de 18 octets, constante UInt32 42 à +4, clé binaire à +8..15. Le nom interne peut précéder un renommage. Dans `0x2107`, compteur à +9 puis entrées `0x210b/1`, lire le nom à +4. Les 32 octets suivants portent la même constante et la même clé. Jointure sur cette clé unique non nulle, **pas** sur le rang ni sur le nom interne. Un filtre `track_name` doit désigner une seule piste actuelle, par nom exact.
+
+#### Inserts et catalogue
+
+`get_track_inserts(track_name=None)` rend les slots occupés. `0x2627/1` : UInt16 11, puis onze slots. Conserver les trous (`0x2625/1 → 0x2626` vide). Ne pas renuméroter les processeurs sans état. Un `0x2616/1` normal contient `0x2615`, un sélecteur 00/01 et la table `0x2614/1`. Deux variantes multi-mono :
+
+- `0x2617/1` : enfant `0x2616` puis octet 2, 6, 8 ou 10 pour le nombre de canaux.
+- `0x2618/3` : `0x2615` puis dix sélecteurs 00/01 suivis chacun d'un `0x2614/1` à quatre zéros, et un zéro final. Les sélecteurs 0 et 8 sont précédés de 08 et 02 respectivement. Dix états; pas de courbes déduites de tables vides.
+
+Le premier enfant `0x2615/1` contient `0x2626/1` vide, deux octets, puis `0x2613/10` (préfixe de deux octets avant l'état). Le segment intermédiaire de deux octets est un index UInt16 dans `0x1018` (compteur UInt32, entrées `0x1017/9`). Entrée : octet 3 ou 8, nom, descripteur de 19 octets, identifiant textuel, suffixe de 12 octets. Inverser **chacun** des trois groupes de quatre premiers octets du descripteur pour obtenir `catalog_code`.
+
+`0x2615 → 0x2613 → 0x1038/2` : UInt32 nombre de chunks, puis pour chacun longueur L UInt32 (≥20) et L octets, puis quatre octets finaux. Zéro chunk : exactement huit zéros, `state_code=None`. Un chunk : L = taille du payload − 12. Dix chunks uniquement sous `0x2618`. Le code d'instance occupe les octets +8..19 de la zone qui suit chaque longueur (donc +16..27 du premier payload global). Vérifier les huit premiers octets contre le catalogue; les quatre derniers peuvent décrire une variante de canaux. Même code pour tous les chunks. Rendre les deux codes hexadécimaux, `state_count`, `multi_mono`, `multi_mono_channels`, `plugin_name`, `plugin_id`, `catalog_index`, `track`, `track_index` et `slot`.
+
+#### Contrôles mémorisés du plugin
+
+`get_plugin_state(track_name, slot)` lit une table nommée, pas n'importe quel état propriétaire. Offsets du payload `0x1038` : +8 longueur **UInt32 BE** égale à la taille moins 12, +12 quatre FF, +16 code d'instance, +28 `elckComplete Controls State` complété par des zéros sur 36 octets, +64 quatre 01. À partir de +68 : identifiant ASCII imprimable unique, NUL, padding nul jusqu'au prochain multiple de quatre, valeur **BE** (`d_` Float64 fini, `l_` Int32). Fin à quatre zéros. Lire séquentiellement, sans chercher des motifs dans les valeurs. Le dictionnaire retourné est détaché et conserve les préfixes. Aucun rapprochement implicite avec un nom de paramètre automatisable.
+
+`copy_plugin_state(source_track, source_slot, target_track, target_slot)` : même session, pas de multi-mono, identifiant non vide, même entrée catalogue, mêmes 68 premiers octets et mêmes clés dans le même ordre. Seuls les octets des valeurs peuvent différer. Conserver le bloc cible et son offset. Retour : nombre de contrôles, pas nombre de valeurs différentes. Ni chargement de preset externe, ni écriture libre de paramètres propriétaires.
+
+#### Courbes enregistrées
+
+`0x2614/1` : compteur UInt32 puis paramètres. Un compteur isolé, même positif, ne définit aucune courbe. Si des entrées sont présentes, leur nombre doit correspondre exactement. `get_plugin_automation(track_name=None, slot=None)` ajoute aux champs de l'Insert les infos de chaque `0x260f/2` : octet 1, enfant `0x260b/1`, puis nom, index UInt32 **pas nécessairement consécutif**, trois indicateurs 0/1 (bypass, continu, activé), nombre de pas UInt32, zéro et identifiant textuel. L'index est unique dans cette table. Pas de conversion implicite en Hz, dB ou libellé de preset.
+
+Enveloppe commune aux paramètres (`0x260b`, largeur W = 4) et aux lanes de Send (`0x260a`, W = 2) :
+
+| Offset | Champ |
+|---|---|
+| +0, +4 | `01 46 01 00`, puis UInt32 taille du payload moins 10 |
+| +8, +10 | Base UInt16 (0 échantillons, 1 ticks), nombre de points N UInt32 |
+| +14, +16 | W UInt16, nombre de segments N−1 UInt16 |
+| +18 | Origine UInt64 : 0 ou 10¹² respectivement |
+| +26 | Valeur initiale signée de largeur W à la position 0 |
+| +26+W | N−1 paires : position UInt32 **LE** strictement croissante puis valeur signée W |
+| fin | Deux zéros; taille totale `28 + W + (N−1) × (4 + W)` |
+
+Le temps n'est pas traité comme un UInt24 big-endian suivi d'un flag. Chaque nœud rend `position`, `raw` et `value`. Paramètre continu (zéro pas) : code Int32 dans [−2³⁰, 2³⁰[, normalisé par `0.5 + raw / 2**31`, **pas un Float32**. Paramètre discret : entier dans [0, nombre de pas[, de 2 à 2³¹ pas. Les octets `65 5c df d2` ont été signalés comme valeur spéciale; signification non corroborée. Conserver le code signé avec `value=None`, sans l'interpréter ni autoriser sa création ou son écrasement.
+
+`set_plugin_automation_value(track_name, slot, parameter_index, position, value)` modifie uniquement la valeur d'un nœud existant d'une courbe activée, non bypass, non multi-mono, ayant plusieurs points et un seul chunk d'état. En continu, arrondir `(value − 0.5) × 2**31` pour une entrée dans [0,1], avec saturation à 2³⁰−1 pour le dernier code. Retour : le code entier sérialisé. Aucun déplacement, ajout, modification de preset, de routage ou de timing.
+
+#### Sends
+
+`get_track_sends(track_name=None)` ne prend jamais la sortie principale pour le Send A. Sur le profil moderne, onze `0x260d/6` directs : sortie à l'item 3, UInt32 10, puis envois aux items `5 + 2i` (i = 0..9), avec ordinal UInt16 avant les slots 1..9. Une sortie legacy isolée ne donne aucun Send; un compteur moderne sans ses slots est une erreur. Les slots vides à six items ne sont pas renumérotés.
+
+Le profil moderne à douze items contient : `0x1029/14`, `01 00`, `0x260e/9`, `01`, `0x260a/1` (niveau), `01`, `0x260a/1` (mute), `00`, deux `0x260c/2`, neuf zéros, `0x485a/2`. Dans la variante à quinze items, la place réservée après le mute devient `01` + une lane supplémentaire, puis une autre paire `01` + lane suit les deux panners avant huit zéros et le dernier bloc. Un slot vide possède un état de 279 octets, cinq zéros, deux panners de quatorze zéros, neuf zéros et `0x485a/2` de cinq octets.
+
+Le profil antérieur `0x261b/11` à sortie `0x260d/5` peut avoir une liste clairsemée : UInt16 nombre de Sends puis, pour chacun, ordinal UInt16 0..9 unique et `0x260d/5`. Ne pas rabattre le dernier Send sur le premier. Treize items : `0x1029/13`, `01 00`, `0x260e/8`, paires sélecteur/lane de niveau et de mute, un zéro, deux panners, `01`, lane auxiliaire puis huit zéros.
+
+Dans ces deux familles, nom de destination à +36 du `0x260e`, suivi de 19 octets (18 dans la variante antérieure). État `0x1029` de 279 octets : +0 mode (0 pré, 1 post), +1 niveau Int32 en dixièmes de dB, +5 mute Int32 0/1. Les courbes de niveau et mute emploient la même base de temps; ne pas substituer l'état à leurs points.
+
+`set_track_send(track_name, slot, *, level_db=None, pre_fader=None)` exige au moins une option. Un changement pré/post ne modifie que +0. Le niveau (−144 à +12 dB, arrondi au dixième) exige une seule valeur dans la lane de niveau et l'égalité des Int32 +1 et +87 avec l'Int16 de cette lane à +26. Mettre à jour ces trois champs ensemble; si les copies divergent, conserver la lecture et refuser le changement de niveau sans appliquer non plus un éventuel pré/post demandé en même temps. Ni création, ni mute, ni réaffectation du bus.
+
+### 10.15 Routes du mixeur, panoramiques multicanaux et affectations Atmos
+
+`get_mixer_routes(track_name=None, *, send_slot=None)` lit les sorties principales, ou le Send occupé à l'ordinal 0..9 demandé. Retour par piste : `track`, `track_index`, `send_slot`, `routes`. Une route porte `destination`, `bus_index`, `bus_id` hexadécimal, `route_index`, `format_code` hexadécimal, `channels` et les champs d'affectation ci-dessous. Une sortie legacy sans route ni panner peuplé dans le profil reconnu n'est pas un Send. Aucune sélection par préfixe de nom.
+
+#### Liaison du catalogue aux sorties
+
+- Sous `0x2603`, entrée `0x2602` de type 10, 12 ou 14 : préfixe `02`, octet de format, nom à +2, compte K UInt32, K identifiants de canaux UInt16 puis 36 octets. Avant l'enfant `0x2601`, la constante 42 est à −28, la clé de huit octets à −24 et le parent de seize octets à −16. Dans le suffixe après l'enfant, `ff 00` ou `02 00`, second octet de format à +2, compte supplémentaire UInt32 à +3 puis identifiants UInt16 à +7. Clés non nulles et uniques; pas de canaux dupliqués sur le chemin.
+- Dans `0x260d`, état `0x1029` puis compte UInt16 (1 ou 2) et autant de `0x260e` directs de types 7, 8, 9 correspondant aux versions 10, 12, 14 du bus. `0x260e` : `route_index` UInt16 à +0 **distinct** de l'ordinal du bus, constante UInt32 42 à +8, clé à +12, parent à +20, nom à +36. Après le nom, queue de 17, 18 ou 19 octets : format à +0..1, index d'objet UInt64 à +2, zéro à +10, premier canal renderer UInt32 à +11. Vérifier clé, nom, parent et format. Deux routes ne doivent pas résoudre le même bus.
+- Extension du format `0a 11` (dix canaux initiaux) : dans le suffixe du bus, code à +23 égal à la queue de route +17, compte UInt32 à +24 et canaux UInt16 à +28. Type 8 : `0a 14` / `24` +6 (16 canaux), `0a 0e` / `20` +4 (14). Type 9 : `0a 0e` / `1e` +2 (12) puis `00 00 fe ff`. Le format seul ne suffit pas.
+
+#### Affectations, pas rendu
+
+Deux index intégralement à FF donnent `role="bus"` sans affectation. Pour une affectation, `renderer_channel` est une base **zéro**, non déduite du rang du bus, avec largeur bornée à 128 canaux. Les valeurs inconnues sont `None`, pas des numéros déduits du nom.
+
+- `object` : mono `00 00` ou paire `01 01`, fin `00 0c` suivie du second octet de format (et zéro en type 9). Pour chaque canal, résoudre un descripteur mono unique. Après son libellé à +9 dans le suffixe, vérifier l'index d'objet, puis libellé répété à +14 du segment suivant, catégorie et canal du renderer. Les deux index progressent de un par canal, la catégorie est commune. `object_index` est l'index stocké, pas l'identifiant affiché dans une autre application.
+- `bed` : index objet absent, route `0e 11` de dix canaux, fin `00 11 11 00`. Le bus répète nom, catégorie et base renderer. `bed_subpath` : route mono type 8 fin `00 11 00`, parent `0e 11` type 12 de dix canaux identifié par les huit derniers octets du parent. Vérifier le canal dans la liste du parent. Le renderer désigne la base **du parent**, pas le numéro du haut-parleur. Le nom du parent est aussi rendu (`parent_bus`).
+
+#### Banques et édition statique
+
+`get_mixer_panners(track_name=None, *, send_slot=None)` rend les mêmes liens, la banque `bank` (0 ou 1), les trois octets `link_flags` en hexadécimal et `lanes`. Après les routes, chaque lane directe est un sélecteur 01 suivi de `0x260a/1`. Avant les deux `0x260c/2`, les positions inutilisées jusqu'à trois sont nulles. Le suffixe comporte les lanes supplémentaires puis `9 − nombre de lanes supplémentaires` zéros et, pour le type 6, `0x485a/2`. Profils `nombre d'items : routes / lanes avant / après` :
+
+| Type | Sortie | Send |
+|---|---|---|
+| 5 | 13 : 1/2/1 ; 14 : 1/3/1 ; 16 : 1/3/2 | 13 : 1/2/1 |
+| 6 | 10 : 1/1/0 ; 12 : 1/1/1 ; 13 : 1/3/0 ; 15 : 1/3/1 ; 18 : 2/3/2 | 12 : 1/2/0 ; 15 : 1/3/1 |
+
+Un `0x260c` peut être vide (14 zéros), compact (type 5 : une paire 01/lane puis 13 zéros) ou complet (14 paires). Chaque lane i retourne son index, `timebase`, ses `nodes` (position, valeur Int16 brute selon §10.14) et ses `snapshots` (Int32 dans l'état `0x1029`). Pour la banque b : i=0..6 à `13 + 28b + 4i` et `99 + 28b + 4i`, i=7 à `79 + 4b`, i=8 à `155 + 48b` et `159 + 48b`. Aucun autre miroir inféré. Ne pas déduire un haut-parleur actif de la seule présence d'une banque.
+
+`set_spatial_pan(track_name, *, x=None, y=None, elevation=None)` écrit **uniquement la sortie principale**. Au moins un entier est requis. Banques complètes, ordonnées depuis 0, quatorze lanes statiques en échantillons, valeurs recoupées avec tous les miroirs. X = lanes 0 et 1 égales, Y = lane 2, élévation = lane 8. Deux banques liées ont X opposés (premier X ≤ 0), Y et élévation identiques. Profils vérifiés :
+
+- État type 13, une banque, +69..71 = `00 00 00` : objet mono, bus `0a 0e` à 14 canaux ou `0a 14` à 16 canaux. X et Y de −100 à +100, élévation de 0 à 100.
+- Type 13, deux banques, `01 01 01` : bus `0a 14` à 16 canaux, Y et élévation liés uniquement.
+- Type 14, deux banques, `01 01 01` : bus `0e 11` à dix canaux, seul ou accompagné d'un objet stéréo. X de −100 à 0 et opposé sur la deuxième banque, Y commun de 0 à 100. Pas d'écriture d'élévation sur ce profil.
+
+Préparer toutes les modifications avant de remplacer la valeur Int16 à +26 des lanes concernées et les Int32 associés. Retour 0 si identique, 1 si changement. Aucune création de route, réaffectation d'objet, modification des flags ni substitution à une automation.
+
+**Niveau de preuve (§10.14–10.15).** Comparaisons de fichiers réels et de cas synthétiques, sauvegarde/relecture et réversibilité. Les états de panoramique ont été comparés à d'autres états stockés du même profil. Il ne s'agit pas de tests d'écoute, de restitution du renderer ni d'une certification de réouverture dans Pro Tools.
+
 ## 11. Clip Groups
 
 La lecture des définitions est indépendante des clips audio : `0x262c` contient un compteur UInt32 et des `0x262b`; l'ID de groupe est leur ordinal. Les macros de timeline utilisent ce namespace, pas celui de `0x262a`. Le lecteur `get_timeline_clip_groups()` accepte autant de définitions et de macros visibles que la session en contient. Les écrivains restent intentionnellement plus étroits : `delete_clip_group()` dissout le profil simple historique, `create_clip_group()` convertit une région audio native existante à partir d'un prototype de template, et `create_empty_clip_group()` écrit le profil natif vide décrit en 11.2.
@@ -1791,7 +1997,7 @@ Le profil d'écriture validé est le groupe audio simple mono/composant suivant 
 - Le payload `0x2523` cloné reçoit le nouveau début à `+0`, le nouvel ID à `+16`, la fin `start + length` à `+44`, et sa valeur à `+36` est ajustée par la différence de longueur par rapport au prototype. Les autres octets restent ceux du prototype.
 - Le `0x2423` cloné porte `[group_id UInt32][name_length UInt32][UTF-8][queue conservée]`; le `0x2425` parallèle porte le nouvel ID UInt32 à `+5`.
 - L'événement audio source est déplacé (cloné puis remplacé) dans la nouvelle `0x1052` cachée avec queue audio conservée et timestamp interne décrit ci-dessus. Dans la piste visible, son clone devient la macro : ID `N` à `payload+2`, `start_samples` UInt64 à `payload+7`, flag obligatoire `payload+18 = 1`, queue `00 00 01`. Omettre ce flag produit un groupe présent dans la Clip List mais absent de la timeline.
-- Trois enregistrements standard de `0x0002` (nom `0x2423`, métadonnée `0x2425`, piste cachée `0x1052`) sont ajoutés dans les séries respectives des trois prototypes. Les nouveaux blocs reçoivent des offsets synthétiques uniques seulement pour cette relocalisation; `save()` les remplace par leurs offsets sérialisés. Les définitions `0x262b` et événements `0x1050` ajoutés ne reçoivent pas d'enregistrement supplémentaire dans le profil observé.
+- Trois enregistrements standard de `0x0002` (nom `0x2423`, métadonnée `0x2425`, piste cachée `0x1052`) sont ajoutés à la fin des groupes scalaires respectifs des trois prototypes (ancre unique, §2.2). Les nouveaux blocs reçoivent des offsets synthétiques uniques seulement pour cette relocalisation; `save()` les remplace par leurs offsets sérialisés. Les définitions `0x262b` et événements `0x1050` ajoutés ne reçoivent pas d'enregistrement supplémentaire dans le profil observé.
 
 Toutes les validations précèdent la mutation et l'arbre est restauré transactionnellement si une étape échoue. `start_samples` et `start_samples + length` doivent tenir dans UInt32, bien que la macro visible utilise un UInt64. Les groupes imbriqués, plusieurs composants/événements/pistes internes, fades internes, prototype placé plusieurs fois, région source absente ou ambiguë, et toute queue ou compteur non observé sont refusés.
 
@@ -1808,7 +2014,7 @@ Le profil écrit est le suivant :
 - Le payload `0x2628` commence par le nom, puis `00 50`, un sélecteur de largeur `0x10`, `0x20`, `0x30` ou `0x40`, `44 08 00`, l'origine opaque UInt32 LE `0xE8D4A510`, la durée little-endian de largeur sélectionnée, et deux UInt32 LE `start_samples`. Les deux champs temporels doivent tenir dans UInt32.
 - Sous cette définition, `0x2523 → 0x2526` contient un payload de 65 octets. Il porte le début à `+0`, l'ID à `+16`, l'origine encodée sur cinq octets à `+29`, l'origine plus durée sur cinq octets à `+36`, et la fin à `+44`. Les autres octets sont fixes dans le profil vide observé.
 - Le nouveau `0x2423` est `[group_id UInt32][name_length UInt32][nom UTF-8][cinq octets nuls]`. Le `0x2425` parallèle est un payload opaque de 103 octets du profil observé; seul son ordinal UInt32 LE à `+5` est écrit par l'API. La playlist interne `0x1052` est vide et a exactement le header `01 00 00 00 3F 00 00 00 00 01 00`.
-- La macro visible est `0x1050 → 0x104f` de 35 octets, `group_id` à `+2`, `start_samples` UInt64 LE à `+7`, type `0x03` à `+15`, flag `0x01` à `+18`, et queue secondaire `00 00 01`. Trois enregistrements standards `0x0002` sont ajoutés pour le nouveau `0x2423`, `0x2425` et `0x1052`; leurs offsets synthétiques ne servent qu'à la relocalisation de `save()`.
+- La macro visible est `0x1050 → 0x104f` de 35 octets, `group_id` à `+2`, `start_samples` UInt64 LE à `+7`, type `0x03` à `+15`, flag `0x01` à `+18`, et queue secondaire `00 00 01`. Trois enregistrements scalaires (§2.2, une ancre unique par groupe) `0x0002` sont ajoutés pour le nouveau `0x2423`, `0x2425` et `0x1052`; leurs offsets synthétiques ne servent qu'à la relocalisation de `save()`.
 
 La piste cible doit être unique. Elle peut être vide, ou contenir seulement des macros de groupes vides déjà vérifiées; les placements audio, fades et autres événements sont refusés. L'API déplace les macros par ordre chronologique après insertion. Elle retourne `group_id`, `group_name`, `track`, `start_samples`, `length_samples` et `end_samples`.
 
@@ -1841,17 +2047,20 @@ L'opération complète est transactionnelle. Sans racine `0x262c`, `delete_clip_
 
 - Édition de sessions PTX existantes seulement; aucune création complète depuis zéro. Le seul authoring de session est le builder audio générique fondé sur un template natif strict.
 - Payloads métier little-endian seulement.
-- Conversions temporelles limitées à 24, 23.976 non-drop, 29.97 Drop Frame et, dans le changement non publié, 25 non-drop. Le mapping natif 25 fps et la sortie de déplacement ont été validés dans Pro Tools.
-- Audio et fondus seulement sur la timeline. MIDI, contrôleurs continus, pistes/clips vidéo, Inserts, Sends, authoring I/O général, écriture/automation Pan générale, Mute automation et automation de plugins ne sont pas pris en charge. La lecture `get_track_outputs()` (§4.1.3/§4.1.6) couvre les bus mono/stéréo autonomes sur pistes Audio mono. `set_track_output()` exige des playlists nommées, réutilise un code actuel ou calibre depuis au moins deux bus distincts cohérents. Mono→Mono, Mono→Stereo avec deux pans vides vérifiés et Stereo→Mono avec pan statique centré exact et sans référence standard à la lane sont validés manuellement (§4.1.7). Stereo→Stereo préserve le pan centré statique exact et est validé manuellement (§4.1.8); réaffectation ou retrait d'un pan non centré/automatisé restent refusés. Aucune création de chemin ou de piste Audio stéréo, pan général ou autre routing multicanal n'est ajoutée. La lecture `get_track_pan()` (§10.5) reste mono; `get_track_pan_lr()` (§10.7) couvre les pans statiques mono/stéréo corroborés. L'écriture `set_track_pan()` couvre les lanes statiques existantes mono (§10.6) et stéréo (§10.8) corroborées, sans automation ni création de lane. `get_pan_automation()` (§10.9) lit les courbes mono du profil corroboré, et `set_pan_automation()` (§10.10) les remplace sur une lane existante avec prévalidation complète, la lecture stéréo §10.11 et l'écriture stéréo §10.12 sont également corroborées; un seul bus distinct affecté ne permet pas la calibration.
+- Le timecode utilise les 19 cadences de §1.4. La lecture d'un enum inconnu ne rend pas sa conversion possible. Tempo et mesure sont indépendants de la cadence : édition sur les paires natives 44,1 ou 48 kHz little-endian de §10.13, mesure entière x/4. Aucun changement du mode Manual/Conductor.
+- Timeline : placements audio, fondus et instances de groupes, pistes et clips MIDI (§4.3), placements vidéo en images avec origine (§4.4). Édition de l’origine limitée aux profils non-drop de §1.4.1. Édition MIDI limitée à la hauteur d'une note active native non partagée. Pas d'édition des contrôleurs ou de la vidéo.
+- Mixeur : inspection des Inserts, courbes, tables de contrôles reconnues et Sends (§10.14). Édition ciblée des points, copie d'une table compatible, pré/post et niveau statique. Lecture des affectations spatiales et édition de coordonnées statiques selon §10.15. Pas de création ni de réaffectation d'Insert, de Send, d'objet ou de bed, ni de moteur de rendu.
+- Réaffectation de sorties : bus autonomes mono/stéréo sur pistes Audio mono seulement (§4.1.3–4.1.8). La réaffectation exige les identités et géométries vérifiées, un code observé ou au moins deux bus distincts cohérents pour le calibrage. Pan centré statique requis pour quitter un bus stéréo ou en changer. Pas de création de chemin matériel, de piste ou de routing multicanal.
+- Volume et pan : lecture et modification des lanes principales existantes sur les profils mono/stéréo vérifiés (§10). Remplacement/fusion du Volume, pan statique ou remplacement de courbe de pan par côté; pas d'édition générale de toutes les automations, de création de lane arbitraire ou de mute automatisé.
 - Aucune création ou réorganisation de pistes, import/export audio général ou suppression arbitraire de définitions/événements. Le renommage/visibilité des slots précréés (§4.1.1) et la suppression des pistes Audio vides dans le profil strict `delete_tracks()` (§4.1.2) sont pris en charge; ce dernier n'est pas une suppression générale de pistes peuplées ou de layouts inconnus. Les autres exceptions sont le clonage WAV exact (§6.4), le peuplement audio par manifeste d'un template compatible (§6.5) et l'ajout natif monoPCM24 strict `import_audio()` (§6.9), sans conversion/copie de fichier.
 - Le builder audio 6.5 reste limité aux sessions 48 kHz/23,976 et aux WAV mono WAVE_EXTENSIBLE IEEE float 32 bits munis des métadonnées BWF/UMID requises. Il n'accepte que les profils natifs `native_float_15_142` et `native_float_31_151_u32` documentés ci-dessus; il ne choisit ni ordre, ni regroupement, ni piste à partir d'une convention de filename. Ces politiques appartiennent aux applications clientes.
 - Création de Clip Group limitée aux deux profils stricts documentés : le profil audio template-driven 11.1 (une région audio source existante, un prototype interne vide, un composant, une piste et une macro prototype unique) et le profil vide 11.2 (48 kHz/23.976, playlist cible vide ou ne contenant que des macros vides vérifiées, IDs `0..255`). La dissolution reste limitée au cas simple documenté.
-- `create_subclip()` et les trims produisent les combinaisons vérifiées offset UInt24/longueur UInt32 (`01 30 40`) et offset UInt32/longueur UInt24 (`01 40 30`). Ils rejettent encore un sous-clip virtuel d'offset nul et de longueur supérieure à UInt24, ainsi que la combinaison offset UInt32/longueur UInt32, faute de référence Pro Tools. Le split accepte les racines courtes et longues vérifiées et une longueur droite UInt32, mais la coupe relative reste limitée à UInt24 tant que le layout du fragment gauche d'un split tardif n'a pas été observé.
+- Les combinaisons offset/durée des sous-clips et trims par montant sont celles de §6.3. Un offset nul ou supérieur à UInt24 associé à une durée supérieure à UInt24 reste refusé. Le split accepte une racine longue et une longueur droite UInt32, mais la position de coupe relative doit tenir sur UInt24. Les trims en place et la conservation de plages ont des profils différents (§6.7–6.8). Le Sync Point compact est lisible mais non éditable par les opérations de géométrie/gain.
 - Move, duplicate, split et trims refusent les placements avec fondus attachés; la duplication ne clone pas les fades.
 - Fades lus/ajoutés, sans édition de géométrie ni suppression indépendante générale. `delete_clip()` §6.6 retire le fade-out UInt24 unique vérifié avec son clip. Crossfade créé centré Equal Power seulement.
-- Marqueurs ponctuels lus/ajoutés; suppression `delete_marker()` §8.2 du profil legacy à règle unique/assignment0, validée. Aucune édition de marqueur existant, création de sélection ou propriété avancée. Le filtre multi-règle en lecture ne permet pas leur suppression générale.
-- Édition de Clip Gain statique seulement; extensions mixtes 9.2/9.5 préservant les enveloppes quatre/trois nœuds corroborées. Cible statique existante non partagée, clonage partagé 9.3 et premier gain mixte 9.4 validés par ouverture/sauvegarde Pro Tools sur le profil quatre points. La sortie statique avec conservation de trois points 9.5 est également validée avec sa sauvegarde native. Pas d'édition d'enveloppe, d'autre arité ou d'index UUID moderne. Volume publié : ajout/remplacement de nœuds sans suppression. Nouveau remplacement/fusion 10.2/10.4 non publié : profils mono et stéréo/mixte validés dans Pro Tools. Remplacement exigeant une enveloppe non vide; aucun writer multi-cible/automation générale.
-- Résolution exacte du fichier physique lorsque le catalogue indexé `0x1004`/`0x103a` vérifié est présent; repli nominal sans garantie dans les autres layouts. Le lecteur public ne vérifie pas l'UUID BWF, tandis que le relink renouvelle et synchronise explicitement l'identité BWF/PTX de son clone.
+- Marqueurs : lecture par règle, commentaires vérifiés, ajout et suppression ciblée de points à une ou deux propriétés, couleur primaire par index. Pas de création de sélection, d’édition de texte existant ou d'édition générale des propriétés avancées (§8).
+- Clip Gain : lecture et édition explicite de courbes en coordonnées source et édition statique séparée (§9). Lien historique ou compact à identité corroborée. Pas de déduction des dB affichés à partir des limites de l'interface.
+- Résolution exacte du fichier physique lorsque le catalogue indexé `0x1004`/`0x103a` vérifié est présent; repli nominal sans garantie dans les autres layouts. Le lecteur public ne vérifie pas l'UUID BWF, tandis que le relink renouvelle et synchronise explicitement l'identité BWF/PTX de son clone. `include_paths` et `get_referenced_volumes()` décrivent les références enregistrées, sans garantir l’existence des médias. Le nom de film rapproché par stem n’est pas une identité physique vérifiée.
 - Arbres limités à 128 niveaux, `block_type` pris en charge sur 8 bits, contenus/offsets sur UInt16/UInt32 et fichiers sérialisés dans l'espace UInt32.
 - Les révisions PTX non présentes dans le corpus peuvent contenir des flags, géométries ou conteneurs inconnus; ils sont préservés lorsqu'ils restent opaques, mais une opération qui doit les interpréter les rejette.
 
@@ -1932,7 +2141,7 @@ La nouvelle paire native montre uniquement, dans l'état fonctionnel de la piste
 - deuxième `0x260c` : vide et byte-identique;
 - aucun changement de la route de l'autre piste, catalogues I/O, clips, placements ou WAV.
 
-Si la lane possède un `original_offset` existant non nul, il faut une unique racine `0x0002`. `_raw_0002_payload()` et `_validate_0002_record_layout()` valident son payload actuel; ce profil exige également des records standards non vides (un payload sans records ne prouve pas l'absence de références). Puis leurs pointeurs UInt32 LE sont examinés : **toute référence à cet offset est refusée**, pas purgée expérimentalement. La paire native conserve ses 172 records standards avec mêmes métadonnées/cibles logiques; aucun ne référence la lane retirée. Une lane créée en mémoire à offset 0 n'a pas de référence source à examiner.
+La paire native conserve ses 172 références scalaires avec les mêmes cibles logiques. Aucune ne référence la lane retirée. Pour les contrôles actuels (y compris parents et vecteurs), voir §4.1.7 et §2.2.
 
 Dix tests supplémentaires, dont six natifs optionnels : destination mono déjà utilisée (code réel non calibré) ou inutilisée/calibrée, compositions depuis l'arbre courant, refus pan/automation/table/référence sans modification du route ni des métadonnées, exactitude route/pan native et absence d'autres mutations, conservation de l'offset parent, bookkeeping de la lane retirée, cycles API sur les deux originaux et sortie modifiée, restauration du fichier entier, sauvegarde et réouverture Pro Tools. **Ouverture/sauvegarde/réouverture manuelles confirmées** : les références natives après sauvegarde et après réouverture gardent les route/pans vides, catalogues et placements exacts; chacune passe deux cycles API byte-identiques et une composition mono/stéréo/mono byte-identique. **Suite locale 321 tests réussis; étape clôturée.** Les autres changements natifs d'UI, chemins, timestamps de sauvegarde et identités de clips restent opaques, pas transposés au writer.
 
@@ -2454,8 +2663,8 @@ média; refresh temporel opaque de save non repris. La paire ne corrobore pas
 le tail104 C5/counter magique du contributeur. Son helper fixe les largeurs
 du prototype, remplace les 16 derniers octets audio par un UUID et impose
 une sentinelle : ne pas réutiliser ces writes sur ce profil. L'ancien
-`create_subclip()` écrit identity22..37 : différence avec la zone observée
-ici à auditer séparément; son writer reste inchangé, pas certifié par cet essai.
+`create_subclip()` écrivait alors aux offsets 22..37. Le correctif de développement
+utilise les offsets 23..38 et préserve l'octet 22 (§6.3); cet essai initial portait sur la conservation de plages.
 
 Candidat **externe isolé**, aucune méthode `keep_clip_regions()` intégrée :
 171949 octets SHA `dcb02dc8ecf9109cbaa6d34931c8b29b632cede3df89dec76e5f00eb778b0da5`.
@@ -2560,11 +2769,58 @@ La permutation stable chronologique des événements seuls conserve IDs, timesta
 
 Le correctif du builder est vérifié par neuf nouvelles régressions, dont l'oracle natif et le test d'un ordre physique invalide que le reader ne distingue pas. Les overlaps compatibles historiquement acceptés restent couverts; le tri ne retourne pas silencieusement une priorité de paire overlapping. Le lot réel a aussi été reconstruit intégralement par le builder corrigé : mêmes131 plages/médias, sources WAV byte-identiques, fin10:43:03:10 et ordre physique chronologique. Le mainteneur confirme aussi cette sortie construite par le code corrigé; sa sauvegarde native conserve les131 placements et passe deux cycles API byte-identiques, couverts par une nouvelle régression. Suite664 tests. Aucune validation universelle de toutes les priorités Pro Tools ou de l'import PCM24 non chronologique n'est déduite.
 
+### Références complémentaires de développement — provenance et limites
+
+Les propositions de KatzZero ([périmètre](https://github.com/sebedard-creator/pt_api/issues/4), [gain](https://github.com/sebedard-creator/pt_api/issues/5), [tempo](https://github.com/sebedard-creator/pt_api/issues/6), [PR de lecture](https://github.com/sebedard-creator/pt_api/pull/7)) ont orienté les comparaisons. Les règles retenues sont celles des sections normatives : une correspondance isolée ne suffit pas pour généraliser un facteur ticks/échantillons, un offset ou un type de donnée.
+
+Les contrôles automatisés utilisent des constructions synthétiques autonomes et, hors distribution, les sessions comparatives du mainteneur. Références publiques additionnelles, identifiées par leur révision et utilisées comme données :
+
+- [ptformat](https://github.com/zamaudio/ptformat/tree/4a6f535ac45f717db9de63b470e52f4c0ca92262/bins) et [PTXFormatWriter](https://github.com/jonkubis/PTXFormatWriter/tree/8f0fca9171213ae968a0c7580af3910f28fcb792/control_files) : variantes de catalogues et de fréquence.
+- [ptformat-objc](https://github.com/skirsdeda/ptformat-objc/tree/96aa49a81ac0fed757ef9d0c16175fa8e5b84e06/Tests/PtFormatObjCTests/Resources), [ptpeep](https://github.com/fozziedogg/ptpeep/tree/9596ff5aa9c4bbf7522b02362fb48c98308e9e66) et [ReaperToProTools](https://github.com/Qarmaa/ReaperToProTools/tree/a66b8152b757c461d1f9ee058eeed5aafeab01c9/ptx_tools/templates) : notes, identités, courbes et géométries de sessions.
+- [ptx-session-kit](https://github.com/knobmob/ptx-session-kit/tree/294c59a6f9a13826a1374f5b1e441f28e2f1d968/test) : PTX **générés** et données descriptives pour recouper notamment valeurs, temps et emplacements. Ils ne constituent pas des sauvegardes natives de validation.
+- [Sreejesh Nair, modèle de mixage cinéma](https://www.avid.com/resource-center/film-sound-workflow-secrets) : session de comparaison multicanal, SHA-256 `20cf90b576513f9800f3b7ff7f91f273f0314baca534fed938166508dab03569`. Un fichier de session public n'est pas une spécification du format.
+- [Steve Genewick, modèle de mixage immersif](https://www.production-expert.com/production-expert-1/free-dolby-atmos-template-sessions-for-pro-tools-nuendo-and-logic-pro) : session de comparaison des objets, sous-chemins et envois non contigus, SHA-256 `7cb1d862fb8808a060892a91de8b20abdda113e0a486d5441fc2b960aa5ae6e1`.
+
+Ni les médias ni ces sessions ne sont nécessaires aux tests synthétiques. Le contrôle hors ligne `python -m scripts.audit_ptx_corpus <dossier>` compare les fichiers et les liens, pas le rendu; `--strict` rend également bloquants les refus de profil.
+
 ## 13. Catalogue exhaustif des erreurs
 
-La portée d'« exhaustif » est la suivante : toutes les familles d'échecs explicitement détectées ou propagées par le code courant de `pt_api.py`, ainsi que tous les messages Pro Tools consignés dans le corpus et l'historique des essais du projet. Elle ne prétend pas recenser les messages possibles de toutes les versions de Pro Tools.
+Ce catalogue regroupe les familles d'échecs détectées ou propagées par `pt_api.py` et les messages Pro Tools effectivement observés. Ce n'est pas un inventaire des diagnostics de toutes les versions de Pro Tools. Le nombre de sites `raise` n'est pas un contrat de l'API; une même condition peut emprunter plusieurs chemins.
 
-Le source courant contient1004 instructions `raise` :845 `ValueError`,92 `TypeError`,21 `NotImplementedError`,21 `OverflowError`,8 `FileNotFoundError`,3 `FileExistsError`,1 `OSError` et13 relances nues. L'`OverflowError` interne du calcul rationnel est converti en `ValueError` de plage par les méthodes publiques temporelles.
+**Cartes musicales (§10.13).** Les erreurs de validation précèdent la mutation des deux copies.
+
+| Exception | Conditions |
+|---|---|
+| `TypeError` | Paramètre numérique booléen ou de type non admis, tick de tempo ou unité de pulsation non entière, mesure/numérateur/dénominateur non entiers. La conversion du BPM et l'itération peuvent aussi propager leurs exceptions. |
+| `ValueError` | Carte absente pour conversion/édition, conteneur sans enfant direct unique, copie ambiguë ou non plate, copies divergentes, paire d'écriture absente, non éditable ou de mauvais type. En-tête, origine, taille, compteur, queue, fréquence, framing, flags, ordre ou miroir de mesure invalides. Changement vide ou clés invalides, horloge du tempo hors UInt40, BPM non fini ou non positif, ticks incohérents, position négative ou non finie, bar/beat hors limites. |
+| `NotImplementedError` | Édition musicale hors little-endian 44,1 ou 48 kHz, ou d'une mesure hors profil entier x/4 UInt40. Les en-têtes d'événement et les paires incohérentes sont refusés séparément. |
+| `OverflowError` | Horloge de mesure hors UInt40, échantillons hors UInt64, taille du bloc hors UInt32. |
+
+Une carte absente en lecture donne `[]`. Deux cartes valides mais différentes provoquent `Conflicting nested and root 0x2028 musical maps.` ou le message équivalent pour `0x2029`. Deux copies sont obligatoires en édition, jamais reconstruites depuis un seul côté.
+
+
+**Compléments de lecture et d'édition (§2, §4–8 et §10.14–10.15).**
+
+| Exception ou diagnostic | Conditions |
+|---|---|
+| `TypeError` MIDI | Index de clip ou de note, hauteur non entière ou booléenne. |
+| `ValueError` MIDI | Racine ambiguë, mal formée ou non supportée, compteur, en-tête de nom ou UTF-8 invalide, enveloppe ou type de région inconnu, ID hors liste, géométrie ou unité incohérente, signatures, compteurs, bornes ou fin des chunks invalides, champ MIDI hors 0..127. En édition : index invalide, placement absent/ambigu ou caché, source partagée ou collision de hauteur. |
+| `NotImplementedError` MIDI | Écriture hors profil de région type 2 / version de table 1. |
+| `TypeError` mixeur | Nom non textuel, cible manquante, index, position, coordonnée ou paramètre de type incorrect (y compris booléen), niveau non numérique ou `pre_fader` non booléen. |
+| `ValueError` mixeur | Endianness, structure, UTF-8, compteurs, ordinal, nom, identité ou association incohérents. Slot absent, état tronqué, nombre de chunks ou codes incompatibles, clé de contrôle invalide, dupliquée ou tronquée, alignement ou terminaison incorrects, valeur non finie, identités ou tables incompatibles. Paramètre dupliqué/absent, largeur, horloge, valeur, ordre ou bornes invalides, point introuvable. Send absent, aucune option, niveau hors plage ou copies discordantes. |
+| `ValueError` routes et panoramiques | Catalogue, destination, parent, version, extension, canaux ou affectation non résolus; chemins dupliqués, renderer hors plage ou métadonnées d'objet/bed contradictoires. Sélecteurs, banques, état, couplage ou miroirs incompatibles; aucune coordonnée, coordonnées hors plage, courbe non statique ou non exprimée en échantillons. |
+| `NotImplementedError` mixeur | État opaque ou hors profil nommé, copie multi-mono; modification d'une lane statique, désactivée, bypass, multi-mono ou sans état unique, écriture d'un code non résolu ou remplacement d'un niveau automatisé par une constante. Édition spatiale hors profils, axes ou symétries de §10.15. |
+| `ValueError` table native | Compteur, profondeur, chemin, sélecteur, parent, vecteur, padding ou fin invalide; cible non résolue, ancre non unique ou non scalaire, parent encore référencé après retrait. Groupes de piste, cardinalité, types ou adresses conservées/supprimées incohérents. Collision historique non corroborée ou tentative de modifier un fichier à table endommagée (§2.2). |
+| `ValueError` timeline et groupes | Déplacement ou suffixe Sync Point invalide, attributs de groupe scindé incohérents, décalage négatif, édition d'un événement alternatif ou en boucle, macro sans définition, position musicale sans tempo valide. |
+| `NotImplementedError` positions | Modification non vérifiée d'une ancre en ticks ou d'un groupe scindé; relink d'un événement en lecture seule. Le précontrôle de relink signale `unsupported_placement` sans mutation si une occurrence est identifiée mais non inscriptible. |
+| `ValueError` marqueurs | `Marker timestamp is outside the unflagged sample range.` pour l'ajout hors [0, 2^62[. Conversion musicale impossible si la position est négative ou que le tempo est absent ou contradictoire. |
+| `TypeError` / `ValueError` origine | Argument de type incorrect (booléen inclus), absence ou cumul des deux arguments, composantes non décimales ou invalides, nombre d’images hors UInt32. Racine `0x204d` non unique ou hors profil, zones réservées non nulles, libellés/longueurs ou cadence incohérents, copies divergentes, cadence inconnue. |
+| `NotImplementedError` origine | Origine non nulle lue ou demandée en DF ou à plus de 30 i/s nominales. Concerne aussi le calcul du TC vidéo. |
+| `ValueError` vidéo | Racine, type, compteur ou structure de playlist, région ou événement invalide; nom UTF-8 ou index de région invalide, horloge non vérifiée, attributs, largeur, durée ou suffixe invalides. Les refus de l’origine et du catalogue se propagent. Pas de film unique par stem : nom physique `None`, pas une erreur. |
+| `TypeError` / `ValueError` chemins et volumes | `include_paths` non booléen; catalogue ambigu, compteur, graphe primaire ou entrée invalide, fichier répété par index, référence absente, mauvais type de parent, cycle, troncature, taille ou UTF-8 invalide, NUL, nom physique contradictoire, compteur de références, entrée de volume ou alias incohérent. Deux fichiers homonymes restent distinguables par index. |
+| `TypeError` / `ValueError` / `NotImplementedError` mouvement | Positions ou `clip_id` non entiers ou booléens; nom ou piste vide, invalide ou avec NUL; position hors domaine sans flag; nom/ID, piste ou position sans cible unique; ambiguïté de fondu à destination. Refus d’édition des Sync Points, ancres musicales et fondus attachés (§6.1). |
+| `ValueError` / `OverflowError` noms Audio | Dictionnaire ambigu, compteur ou définition incohérents, champ nom manquant, tronqué ou non UTF-8, doublon avec NUL interne, taille de bloc renommé hors UInt32. Aucun renommage partiel. |
+| `ValueError` suppression compacte | Profils de pistes mélangés, identités ou agrégat incohérents, état non interchangeable, slot ou préfixe inconnu, ordinal erroné ou mal placé. À la sauvegarde : chemin ou cible du compteur `0x2716` incorrects ou miroirs de pointeurs incomplets. |
 
 ### 13.1 Messages observés dans Pro Tools
 
@@ -2577,7 +2833,7 @@ Le source courant contient1004 instructions `raise` :845 `ValueError`,92 `TypeEr
 
 ### 13.2 Exceptions de l'API
 
-Ordre du builder depuis1.6.2 : `NotImplementedError` avec message
+Ordre du builder depuis 1.6.2 : `NotImplementedError` avec message
 `Chronological audio import would reverse caller priority for overlapping clips on one track.`
 si le tri inverserait l'ordre d'une paire overlapping; refus avant mutation des
 prototypes/catalogues ou création de fichiers. `ValueError` avec message
@@ -2585,17 +2841,7 @@ prototypes/catalogues ou création de fichiers. `ValueError` avec message
 physiques ID/timestamp ne concordent pas avec l'ordre préparé, même quand le
 reader trié retourne les bonnes plages. Le dossier final n'est pas publié.
 
-Extension non publiée des commentaires de marqueurs (§8.3), sept nouveaux
-sites de `raise` : `TypeError` pour `include_comments must be a Boolean.` ou
-`Marker comment must be a string.`; `ValueError` pour `Marker comment cannot
-contain a null byte.`, `Marker comment must be valid UTF-8.`, `Marker comment
-is too long for the PTX format.` et `Invalid UTF-8 marker comment.`.
-Le site `Unsupported marker comment profile (...)` regroupe : legacy
-one-property shape required, child geometry, point payloads, primary bounds,
-point timestamps, primary length, secondary length, UUID envelope, comment
-copies disagree et NUL in comment. Aucun retour partiel/texte vide silencieux;
-les refus d'ajout précèdent les mutations. Les autres erreurs d'index/nom/TC,
-de règle/playlist/population et les exceptions natives de save restent propagées.
+Commentaires et couleurs (§8.3–8.4) : `TypeError` pour `include_comments` non booléen, commentaire non textuel ou index de couleur non entier/booléen. `ValueError` pour NUL, UTF-8 invalide ou longueur hors UInt32. `Unsupported marker comment profile (...)` regroupe forme du point, compteurs de propriétés discordants, géométrie des enfants, bornes, timestamps différents ou négatifs, vecteur hors limites, tailles primaire/secondaire, enveloppe UUID, copies divergentes ou NUL. Aucun résultat partiel. Pour les couleurs : index absent, répété ou hors plage, profil de couleur ou indicateur d’activation inconnus, composantes RGB invalides ou brut natif non conforme. Les refus précèdent la mutation.
 
 | Exception | Conditions exhaustives par famille |
 |---|---|
@@ -2605,28 +2851,29 @@ de règle/playlist/population et les exceptions natives de save restent propagé
 | `ValueError` — enveloppe et temps | Chemin vide; fichier/en-tête trop court; signature/version/endianness/mode XOR invalide; delta XOR introuvable; sample rate non fini, non positif ou hors UInt32; cadence inconnue; composant/timecode/drop-frame invalide; sample négatif; conversion temporelle non représentable. |
 | `ValueError` — arbre, parsing et sauvegarde | `block_type`, `content_type`, tailles ou offsets hors bornes; profondeur >128; cycle; `original_offset` dupliqué; `0x0001` absent/invalide/mal placé; `0x0002` absent/dupliqué/non final/non EOF/non plat/vide; liaison `0x0001→0x0002` fausse; record/suffixe/compteur de série `0x0002` invalide; cible de pointeur inconnue; relocalisations chevauchantes; métadonnées `0x1028`/`0x204d` absentes, dupliquées ou tronquées. |
 | `ValueError` — pistes et événements | Racines `0x1054` ambiguës; compteurs `0x1054`/`0x1052` incohérents; header, nom UTF-8, compteur ou structure `0x1050→0x104f` invalide; queue audio inconnue; ID de clip timeline inconnu; piste/placement absent ou ambigu; timestamp cible hors champ de stockage; pool de pistes dans le profil UI pré-normalisation observé, qui doit être ouvert et sauvegardé une fois dans Pro Tools avant son premier renommage. |
-| `ValueError` — noms de playlists anonymes/mixtes et remplissage | `Track name cannot be empty.` dans les validateurs de mutation; `Unsupported anonymous main playlist header.`; ou `Track name cannot be empty: unverified anonymous mono track catalog (...)` (libellé historique conservé, y compris pour l'identité Audio stéréo). Raisons : racines `0x1015`/`0x2107`/`0x2519`/`0x2624` absentes/ambiguës, champs non bruts, longueur de nom tronquée/invalide, UTF-8/NUL, compteurs descripteurs/métadonnées/miroirs/slots, structure/largeur/index de canal répétés/ordinaux de descripteur, noms dupliqués, nom/identité metadata contradictoire, identités dupliquées/nulles, familles de miroirs absentes/mal ordonnées, miroir vide, type/nom/identité/ordre/largeur inconnus, chemin/identité/ordre de slot inconnus. Nouveaux contrôles : `Audio channel identities do not match the main playlist count.`; `Main playlist name disagrees with verified Audio identities.`; `Playlist naming requires the verified little-endian profile.`; `Playlist name is too long for the PTX format.`. Les erreurs du parser partagé de map/header/événements sont propagées; prévalidation/préparation intégrales avant mutation. Le refus global `Mixed named and anonymous main playlists are not supported.` est retiré au profit de ces invariants; aucune omission de piste ni fallback count-only. |
+| `ValueError` — noms de playlists anonymes/mixtes et remplissage | `Track name cannot be empty.` dans les validateurs de mutation; `Unsupported anonymous main playlist header.`; ou `Track name cannot be empty: unverified anonymous mono track catalog (...)` (libellé historique conservé, y compris pour l'identité Audio stéréo). Raisons : racines `0x1015`/`0x2107`/`0x2519`/`0x2624` absentes/ambiguës, champs non bruts, longueur de nom tronquée/invalide, UTF-8/NUL, compteurs descripteurs/métadonnées/miroirs/slots, structure/largeur/index de canal répétés/ordinaux de descripteur, noms dupliqués, nom/identité metadata contradictoire, identités dupliquées/nulles, familles de miroirs absentes/mal ordonnées, miroir vide, type/nom/identité/ordre/largeur inconnus, chemin/identité/ordre de slot inconnus, ordre des slots Audio/MIDI ou versions anciennes contradictoires. Nouveaux contrôles : `Audio channel identities do not match the main playlist count.`; `Main playlist name disagrees with verified Audio identities.`; `Playlist naming requires the verified little-endian profile.`; `Playlist name is too long for the PTX format.`. Les erreurs du parser partagé de map/header/événements sont propagées; prévalidation/préparation intégrales avant mutation. Le refus global `Mixed named and anonymous main playlists are not supported.` est retiré au profit de ces invariants; aucune omission de piste ni fallback count-only. |
 | `ValueError` — lecture des sorties bus | `Unsupported mono bus track-output profile (...)` (libellé historique conservé) : identité Audio mono non vérifiée; noms playlist/catalogue contradictoires; payload brut absent; longueur de nom tronquée/invalide, UTF-8 ou NUL; catalogue live `0x2603` absent/ambigu, compteur incohérent ou chemins imbriqués; conteneur de sortie principal absent/ambigu; nombre/position de `0x260e` hors profil à un descripteur; header, réservés ou trailer de sortie non vérifiés; bus sélectionné absent ou homonyme; géométrie mono autonome invalide; identité ou largeur en désaccord avec le descripteur; alias d'identité parmi les chemins mono/stéréo reconnus. Pour la nouvelle géométrie : `Unsupported bus track-output profile (selected path is not a verified autonomous stereo bus).` en cas de préfixe, taille 44, largeur 2, champ autonome/bus, magic, identité non nulle ou suffixe zéro invalide. Les erreurs de map `0x1054`/`0x1052` restent propagées. Aucune liste partielle, aucune mutation. |
 | `TypeError` / `ValueError` — réaffectation mono bus | `track_name`/`output_name` non `str` (`TypeError`), vide/NUL/non encodable en UTF-8 (`ValueError`); tous les refus de map principale nommée et du validateur commun des sorties; `Unsupported mono bus output descriptor block type.`; `Conflicting descriptors for an already-used mono bus.`; `Ambiguous code shared by different mono bus outputs.`; `Track not found in verified mono Audio outputs: ...`. Pour une cible non affectée : `Unsupported unused mono bus output catalog block types.`; `Target mono bus is missing or ambiguous in the live catalog: ...`; géométrie mono autonome invalide via le helper partagé; `Ambiguous identity for the unused mono bus target.`; `Unused mono bus code calibration requires at least two distinct assigned buses.`; `Inconsistent or negative mono bus code calibration.`; `Calibrated mono bus output code is outside UInt8 range.`. Tous les refus précèdent le remplacement unique, sans mutation ni fichier créé; appeler `save()` séparément. |
 | `ValueError` — transition de bus stéréo | Tous les refus communs de réaffectation/calibration précédents s'appliquent aussi aux noms de bus stéréo. `Bus routing requires two verified direct pan containers.` pour compte/type/emplacement des pans inconnus; `Mono-to-stereo requires the verified empty pan containers.`; `Stereo-to-mono requires the verified centered static pan lane.` et `Stereo-to-stereo requires the verified centered static pan lane.` (message construit selon la largeur cible); pour réduction vers mono seulement : `Stereo-to-mono requires an unambiguous pan pointer table.`; `Stereo-to-mono requires a nonempty standard pan pointer table.`; `Stereo-to-mono pan lane has unverified pointer references.`. Les refus propres au payload/layout `0x0002` sont également propagés dans cette réduction. Alias d'identité contrôlés entre les deux géométries. Tous les refus précèdent les mutations du route/pan/métadonnées de suppression, aucun fichier créé. |
 | `TypeError` / `ValueError` / `NotImplementedError` — suppression de pistes | `track_names` est une chaîne, n'est pas itérable, est vide, contient un nom non `str`, vide, NUL ou dupliqué; nom absent; tentative de supprimer toutes les pistes; miroir unique `0x1054`/`0x1015`/`0x2107`/`0x2519`/`0x2587`/`0x2624`/`0x202b` absent, ambigu, tronqué, mal ordonné ou incohérent; liste/compteur/ordinal/pointeur brut `0x0002` non natif; ou playlist contenant un événement. Le dernier cas retourne `NotImplementedError`; tous les autres rejets se produisent avant écriture. |
 | `TypeError` / `ValueError` / `NotImplementedError` — suppression de placement audio | `clip_name must be a string.` (TypeError); vide/NUL/non UTF-8 (ValueError); `Clip deletion requires the verified little-endian profile.`. Erreurs des helpers de définition unique/maps/playlists/événements/bindings propagées. Clip absent/non placé/placements multiples; `Unsupported clip-deletion event payload length.`; `Invalid clip-deletion placement bounds.`; `Unverified fade association for clip deletion.`; `Attached fade-out exceeds the deleted clip.`; `Attached fade-out ownership is ambiguous.`; `Unsupported single fade-out deletion structure.`. Erreurs du décodeur UInt24 répétition/marker/mode/durée propagées. `Clip deletion requires a unique 0x0002 pointer table.`; `Truncated clip-deletion 0x0002 pointer table.`; records invalides; `Conflicting removed clip-event block types.`. NotImplementedError : `Deleting a clip linked to a crossfade is not supported safely.`, `Clip deletion with multiple fade geometries requires a native compaction reference.`, `Clip deletion supports only the verified single UInt24 fade-out.`. Toutes les préparations/validations précèdent les affectations; erreurs d'encodage/collecte propagées sans changement d'objet/metadata, pas de fichier créé ni de save implicite. |
 | `TypeError` / `ValueError` / `NotImplementedError` — trims en place | `cut_samples must be an integer, not bool.`; `clip_name must be a string.` (TypeError). Cut hors UInt32, nom vide/NUL/non UTF-8, `In-place trim requires the verified little-endian profile.`; erreurs des helpers de définition/maps/événements/bindings propagées. `In-place trim requires exactly one main audio placement.`; `In-place trim does not support hidden or alternative timeline events.`; `Unsupported in-place trim audio event profile.` (taille35/+33/conteneur mutable); `In-place trim cut must lie strictly inside the clip.`; `Unsupported in-place trim clip profile (expected native UInt8 virtual/UInt24 length, no gain).` (type4/rawunique/liste/nomexact/header/size/tail/offsetnonzero); `In-place trim requires unshifted, defined native timestamps.`; `In-place trim source offset exceeds the verified UInt8 width.`. NotImplementedError : `In-place trim on a playlist containing fades is not verified.`. Encodage de chaque payload terminé avant toute affectation, exceptions propagées sans remplacer les objets/métadonnées. Aucun save, allocation bin ou WAV implicite. |
-| `ValueError` — clips et noms | `0x262a`/`0x262c` ambigu, compteur ou définition invalide; `0x2628` tronqué, nom UTF-8 invalide, flag audio/groupe inconnu ou sélecteur de largeur autre que `0x10`/`0x20`/`0x30`/`0x40` ou du Sync Point `0x22` explicitement vérifié; `Unsupported 0x2628 Sync Point layout.` pour flags/marqueurs non conformes sous `0x22`; `Audio Sync Point placement starts before sample zero.` si l'ancre moins le déplacement est négative; clip absent/ambigu; nouveau nom vide, NUL, non UTF-8, trop long ou déjà présent; ID source inconnu; modèle `0x2629` sans unique identité 48 octets; offset/longueur de sous-clip direct négatif, nul ou hors UInt32; layout offset nul/longueur UInt32 ou offset UInt32/longueur UInt32 non vérifié. |
+| `ValueError` — clips et noms | `0x262a`/`0x262c` ambigu, compteur ou définition invalide; `0x2628` tronqué, nom UTF-8 invalide, flag audio/groupe inconnu ou sélecteur de largeur autre que `0x10`/`0x20`/`0x30`/`0x40` ou des Sync Points `0x22`, `0x32`, `0x33` explicitement vérifiés; `Unsupported 0x2628 Sync Point layout.` pour flags/marqueurs non conformes sous ces sélecteurs; `Audio Sync Point placement starts before sample zero.` si l'ancre moins le déplacement est négative; clip absent/ambigu; nouveau nom vide, NUL, non UTF-8, trop long ou déjà présent; ID source inconnu; modèle `0x2629` sans unique identité 48 octets; offset/longueur de sous-clip direct négatif, nul ou hors UInt32; layout offset nul/longueur UInt32 ou offset UInt32/longueur UInt32 non vérifié. |
 | `ValueError` — média physique et relink | RIFF/WAVE invalide, big-endian, tronqué, de taille ou d'alignement incohérent; chunk `bext`/`minf`/`regn`/`umid` absent, dupliqué ou trop court; `fmt ` ou `data` du clone/rendu absent, dupliqué ou tronqué; rendu autre que PCM/WAVE_EXTENSIBLE PCM, format PCM incompatible ou taille `data` différente; UMID, stem complet ou abrégé, paire de tokens ou références temporelles `bext`/`regn` invalides ou non concordantes avec le PTX; basename source différent du catalogue PTX ou du stem `regn`; chemin source et destination identiques; extension autre que `.wav`; stems non UTF-8, identiques ou de longueurs UTF-8 différentes; catalogue `0x1004`/`0x103a`, compteurs, noms, ordinaux ou index média invalides/ambigus; suffixe d'enregistrement WAV inconnu ou mélange des variantes `EVAW`/nulle; queue `0x103a` tronquée, sans nœud parent, avec libellé vide/NUL/non UTF-8, marqueur inconnu, terminaison invalide ou compteurs non conformes à `N+1..N+K`, `N+K+2`, `N+K+1`; nouveau nom physique déjà catalogué ou trop long; enregistrements fixes `0x2629` de 48/104 octets impossibles à réassembler ou mal ordonnés; `0x1001`, `0x2628`, ou header source `0x2106` absent, ambigu, tronqué ou de layout inconnu; header `0x2106` source <142 octets; layout source hors du parent/racine spécial ou des flags natifs de production `0x0000`/`0x0001`/`0x2000`/`0x2001`/`0x3000`/`0x3001`/`0x4001`; référence BWF différente de celle du header source; timestamp relink hors UInt32; nouvelle définition de clip en collision; placement exact absent ou ambigu. |
-| `ValueError` — relink Premiere | Header source `0x2106` absent, ambigu ou <142 octets; référence BWF du WAV différente de celle lue dynamiquement dans le header source; placement antérieur à `src_offset`; variante virtuelle Premiere autre que les marqueurs observés `0x04`/`0x84` (sélecteur `0x30`, constante `0x08`). |
+| `ValueError` — profil physique du relink (§6.4) | Incohérence des deux index média, en-tête ou queue `0x2106` non pris en charge, profil virtuel avec en-tête variable, référence incorporée ou paire de timestamps absente, marqueur incompatible avec la géométrie, décalage source produisant un timestamp négatif ou hors UInt32. `get_relink_write_status()` retourne les codes du §6.4 pour le profil PTX; il ne valide pas les fichiers WAV. |
 | Pro Tools — validation externe bloquante | `Could not complete your request because end of stream encountered` : obtenu sur des sorties de relink de clips virtuels Premiere, y compris avec un catalogue hybride créé par import Pro Tools. Ce message démontre que la structure écrite n'est pas encore supportée; il ne faut pas publier ni déployer ce chemin. |
 | `ValueError` — builder audio | Manifeste vide; descripteur sans `audio_path` ou `track_name`; nom de piste, filename physique ou nom de clip vide/NUL/non UTF-8; `physical_filename` contenant un chemin ou n'ayant pas l'extension `.wav`; filename physique ou nom de clip dupliqué sans tenir compte de la casse; placement négatif, hors UInt64 ou dont la fin dépasse UInt64; RIFF invalide; `fmt `/`fact`/`data`/`bext` absent, dupliqué, tronqué ou trop court; format autre que WAVE_EXTENSIBLE float mono 48 kHz/32 bits; byte rate, block align, valid bits ou GUID incompatibles; `data` vide/non aligné; `fact` différent de la durée ou durée hors de la largeur du profil; référence BWF hors UInt32; basic UMID nul; template autre que 48 kHz/enum `0x09`, sans piste visible, noms de pistes dupliqués, piste demandée absente, contenant un événement de timeline visible ou caché, prototype/catalogue non unique, lien média non zéro, ou mélange ne correspondant à aucun des profils stricts `15/142/UInt24` et `31/151/UInt32`; catalogue/playlist/clone incohérent; racine ou nombre de définitions générées incohérent; record fixe autre que 48/104 octets; ID de définition ou index média différent de son ordinal; nom de session vide/NUL ou contenant un séparateur; rechargement généré ne concordant pas avec le manifeste. |
-| `ValueError` — opérations de montage | Aucun placement visible; plusieurs placements; cut hors du clip ou partagé par plusieurs occurrences; source de split hors layout racine vérifié; coupe/offset source relatif hors UInt24; timestamp de coupe ou nouveau timestamp de Start Trim hors UInt32; payload audio non 35 octets; montant de trim nul/négatif/trop grand; composant d'image invalide ou label Drop Frame interdit. Toute opération transactionnelle restaure l'état avant de relancer l'erreur. |
-| `NotImplementedError` — cible audio Sync Point | `Editing the 0x22 audio Sync Point layout is not verified; this profile is supported for reading only.` pour les writers de géométrie/gain utilisant `_editable_audio_clip_info_by_id()`. Refus avant mutation, même si le déplacement Sync Point vaut zéro. Le précontrôle relink retourne plutôt `supported=False` / `unsupported_clip_layout`; split/crossfade gardent leurs refus de profil racine. Renommage/mute indépendants de la géométrie ne sont pas bloqués par cette seule présence. |
-| `ValueError` — fondus | `0x2630` absent/dupliqué; compteur ou payload `0x262f` invalide; nombre d'événements et géométries différent dans le contrat strict d'écriture (définitions inutilisées autorisées par le seul reader); ID inconnu/dupliqué; taille de géométrie placée autre que 22/26/27/29/32/34; `Unsupported 0x262f compact Post Crossfade layout.` pour profil32 à header/mode/forme/padding non vérifiés; `Compact Post Crossfade duration must be positive.` pour durée nulle; profil UInt24 29 octets invalide (`Unsupported 0x262f UInt24 Fade Out layout.`); durées répétées divergentes (`Inconsistent 0x262f Fade Out durations.`); durée UInt24 nulle (`Fade Out duration must be positive.`); association audio absente/ambiguë; début calculé négatif; durée nulle pour crossfade ou >UInt16 lors de la création; type/forme invalide; clip de durée nulle; cible hors clip/ambiguë; fade dépassant les bornes ou déjà existant. |
+| `ValueError` — opérations de montage | Aucun placement visible; plusieurs placements; cut hors du clip ou partagé par plusieurs occurrences; source de split hors layout racine vérifié; coupe/offset source relatif hors UInt24; timestamp de coupe ou nouveau timestamp de Start Trim hors UInt32; payload audio non 35 octets; montant de trim nul/négatif/trop grand; composant d'image invalide ou label Drop Frame interdit. Événement `0x104f` illisible ou nouvel ID susceptible de réactiver un événement audio orphelin visible ou caché, liens média/identité/UUID ou suffixe de gain non vérifiés. Toute opération transactionnelle restaure l'état avant de relancer l'erreur. |
+| `NotImplementedError` — cible audio Sync Point | `Editing the audio Sync Point layout is not verified; this profile is supported for reading only.` pour les writers de géométrie/gain utilisant `_editable_audio_clip_info_by_id()`. Refus avant mutation, même si le déplacement Sync Point vaut zéro. Le précontrôle relink retourne plutôt `supported=False` / `unsupported_clip_layout` ou `unverified_clip_layout`; split/crossfade gardent leurs refus de profil racine. Renommage/mute indépendants de la géométrie ne sont pas bloqués par cette seule présence. |
+| `ValueError` — fondus | `0x2630` absent/dupliqué; compteur ou payload `0x262f` invalide; nombre d'événements et géométries différent dans le contrat strict d'écriture (définitions inutilisées autorisées par le seul reader); ID inconnu/dupliqué; taille de géométrie placée autre que 22/23/26/27/29/32/33/34/36; fade-in UInt24 sans en-tête/forme/padding vérifiés ou de durée nulle; crossfade variable de pré-roll nul, supérieur à la durée, ou de mode et sélecteur non corroborés; `Unsupported 0x262f compact Post Crossfade layout.` pour profil32 à header/mode/forme/padding non vérifiés; `Compact Post Crossfade duration must be positive.` pour durée nulle; profil UInt24 29 octets invalide (`Unsupported 0x262f UInt24 Fade Out layout.`); durées répétées divergentes (`Inconsistent 0x262f Fade Out durations.`); durée UInt24 nulle (`Fade Out duration must be positive.`); association audio absente/ambiguë; début calculé négatif; durée nulle pour crossfade ou >UInt16 lors de la création; type/forme invalide; clip de durée nulle; ancre intérieure ou sans bord audio unique; crossfade dont une moitié dépasse le clip; fade dépassant les bornes ou déjà existant. |
 | `NotImplementedError` — édition adjacente au crossfade compact | `Editing audio attached to a compact 32-byte crossfade is not verified.` lorsque l'ancre d'une géométrie32 touche le début ou la fin de la cible sur sa playlist, détectée par le résolveur de fades de writers ou par `add_fade()`. Refus avant mutation, indépendamment du flag de lien. Le profil32 ne possède aucun writer nouveau. |
-| `TypeError` — mode privé de résolution de fades | `allow_unused must be a boolean.` si le mode privé de `_validated_fade_geometry_bindings()` n'est pas booléen. La surface publique `get_timeline_clips(include_fades=...)` reste inchangée. |
-| `TypeError` / `ValueError` — marqueurs | Session sans playlist principale; règle `0x2030` absente/dupliquée/mal formée; compteur incohérent; payload `0x2077`, longueur ou UTF-8 invalide; index dupliqué/hors `1..65535`; timestamp hors Int64; nom NUL/non UTF-8/trop long; modèle ou zone UUID interne invalide. Pour le filtre `marker_track_name` : argument non `str`, vide ou NUL; catalogue `0x2519 → 0x251b → 0x251c` absent, ambigu, tronqué, dupliqué ou non UTF-8; nom de règle absent; segment final d’assignation `0x2077` absent, de longueur autre que 8, réservé non nul ou ordinal inconnu. |
+| `TypeError` — mode privé de résolution de fades | `allow_unused must be a boolean.` si le mode privé de `_validated_fade_geometry_bindings()` n'est pas booléen. Les options publiques `include_fades` et `include_paths` exigent chacune un booléen. |
+| `TypeError` / `ValueError` — marqueurs | Session sans playlist principale; règle `0x2030` absente/dupliquée/mal formée; compteur incohérent; payload `0x2077`, longueur ou UTF-8 invalide; index dupliqué/hors `1..65535`; position ajoutée hors [0, 2^62[; nom NUL/non UTF-8/trop long; profil demandé inconnu, règle incompatible, mélange de profils, modèle ou zone UUID interne invalide. Pour le filtre `marker_track_name` : argument non `str`, vide ou NUL; catalogue `0x2519 → 0x251b → 0x251c` absent, ambigu, tronqué, dupliqué ou non UTF-8; nom de règle absent; segment final d’assignation `0x2077` absent, de longueur autre que 8, réservé non nul ou ordinal inconnu. |
 | `ValueError` — population de règle legacy à l'ajout/suppression | Six nouveaux sites : `Ambiguous marker population catalogue (0x2519).`; `Ambiguous marker population catalogue (0x251b).`; `Unsupported legacy marker population catalogue.` (type, header/count ou items inconnus); `Invalid legacy marker population entry.` (type/payload/ID illisible); `Unsupported legacy marker ruler-zero population entry.` (taille11, six premiers octets nuls, Boolean+6 et ID répété zéro requis); `A unique legacy marker ruler-zero population entry is required.`. Tous les refus précèdent les mutations d'ajout/suppression et de métadonnées TOC. Catalogue optionnel absent accepté sans garantie d'import; no-match de suppression ne modifie/valide pas cette population. |
-| `TypeError` / `ValueError` — suppression de markers legacy | `Provide a marker index and/or name.`; index non entier/booléen : `Marker index must be an integer, not bool.`; index hors 1..65535; name non str, NUL/non UTF-8. `Marker deletion requires the verified little-endian profile.`; `Unsupported point-marker ruler block type.`; `Unsupported nested point-marker ruler.`; `Marker deletion requires one verified root marker ruler.`. Erreurs de compteur/container §8 propagées. `Unsupported point-marker deletion profile (...)` : marker shape/type/7items, primary payload, point header/name length, NUL in name, point timestamps (Int64 non négatifs/égaux), child geometry, UUID envelope ou legacy ruler assignment inconnus. `Invalid UTF-8 point-marker name.`; `Duplicate marker index: ...`; `Marker deletion requires a unique 0x0002 pointer table.`; refus de records/table brute §12 propagés; `Conflicting removed marker block types.`. Entrée/profil/table/préparation invalides avant mutation, même pour une recherche sans résultat (hors TOC sans suppression); absence de match/règle vide retournent zéro sans changer objets/metadata, pas une erreur. Exceptions d'encodage/collecte propagées sans mutation. |
-| `ValueError` — Clip Gain | Dictionnaire `0x2637` absent/dupliqué/mal formé; compteur trop grand/incohérent ou octets restants; header de record absent/magic invalide, taille déclarée dépassant le payload; header statique non vérifié ou ancienne valeur non finie; header d'enveloppe trois/quatre nœuds (padding/count/flags/segments/réservé) non vérifié, première position non zéro, timestamps non croissants ou valeurs non finies; index de définition hors dictionnaire; gain entrant `NaN`/`+inf` ou hors Float32; payload de clip trop court. Tous les refus précèdent l'écriture. |
-| `ValueError` — Volume | Nom de piste vide/NUL/ambigu; association visible→`0x261c` impossible; `0x2619`, `0x260d` ou `0x260a` absent/ambigu/mal formé; magic, taille, padding, terminateur, compteur de nœuds ou segments incohérent; timestamps non strictement croissants; timestamp hors UInt32; valeur non finie ou hors Int16 déci-dB. |
+| `TypeError` / `ValueError` — suppression de marqueurs | Aucun critère, index non entier/booléen ou hors `1..65535`, nom non textuel, NUL ou UTF-8 invalide. Profil non little-endian, type de règle, imbrication, unicité ou compteur incorrects; erreurs de commentaire et d’enveloppe (§8.3), nombre ou contenu des propriétés non pris en charge, affectation, horloge, identité ou réglages hors §8.2, index dupliqué, `0x0002` manquant, ambigu ou invalide si purge nécessaire, conflit de types à un offset supprimé. Toute la règle est validée avant application, même sans correspondance; zéro sans mutation si aucun point ne correspond. |
+| `TypeError` / `ValueError` — Clip Gain (§9) | Dictionnaire absent, ambigu, non plat ou non éditable; signature, taille, compteur, flags, padding, segments ou fin de flux incohérents. En édition : métadonnée opaque à +18 non référencée ou dépassant un décalage source. ID fourni non entier, hors plage ou discordant avec le nom, identité compacte absente ou discordante. Racine audio, compteur, type, forme de définition, largeur ou suffixe non validés, index hors dictionnaire. Points mal typés, booléens, clés/paire incorrectes, timestamp hors UInt32, liste vide, plus de 65 536 points, origine non nulle, ordre non strict, dB non fini ou hors Float32. Seul le setter statique traite explicitement −∞. Exceptions de l’itérateur propagées avant mutation. |
+| `NotImplementedError` — Clip Gain | Taille de record non supportée; profil ancien avec dictionnaire non vide ou tentative d'écriture sur ce profil; édition big-endian, Sync Point, conversion d'un statique à métadonnée opaque en enveloppe ou édition d'une courbe via le setter statique. |
+| `ValueError` — Volume | Nom de piste vide/NUL/ambigu; association playlist → piste Audio impossible, identité du mixeur absente, non Audio ou ambiguë, géométrie des Sends incohérente; `0x2619`, `0x260d` ou `0x260a` absent/ambigu/mal formé; propriétaire `0x261b`, ordre/sélecteurs des lanes principales ou lane directe legacy ambigus; flags, magic, taille, padding, terminateur, compteur de nœuds ou segments incohérent; timestamps non strictement croissants; timestamp hors UInt32; valeur non finie ou hors Int16 déci-dB. |
 | `TypeError` / `ValueError` / `OverflowError` — remplacement/fusion Volume Audio | Tous les refus de profil/enveloppe du lecteur 10.1/10.3, y compris une autre piste malformée ou largeur/index/identité de stéréo non corroborés. Nom non `str`, vide/NUL/non UTF-8/absent; `replace` non booléen; ordinal non entier/non booléen, négatif ou différent du slot live de piste (pas de playlist); nodes non itérable; paire chaîne/octets, non itérable ou longueur autre que deux; sample booléen/non entier/hors UInt32; doublons entrants; dB booléen/non convertible/non fini, produit non fini ou arrondi hors Int16; remplacement vide (`TypeError`/`ValueError` selon condition). Compteur dépassant `(0xffffffff - 26)//6` : `OverflowError`. Exceptions natives de l'itérateur utilisateur propagées. Aucune mutation avant validation et préparation intégrales; fusion vide/identique autorisée. |
 | `TypeError` / `ValueError` — lecture Volume Audio mono/stéréo | `track_name` autre que `str`/`None` (`TypeError`), vide/NUL/non UTF-8 ou absent (`ValueError`); tous les refus de map nommée et des quatre miroirs d'identité. `Unsupported Audio volume profile (...)` pour racine descriptor absente/ambiguë, identités/largeurs/index de playlists/ordinaux de slots non corroborés, compte ou ordre des noms de playlists de canaux divergent; nom absent : `Track not found in verified Audio volume lanes`. Les refus internes de catalogues mono sont propagés ou enveloppés; le validateur mono par défaut n'est pas élargi. `Unsupported mono volume profile (...)` (message privé partagé conservé) pour slots imbriqués, ownership/type du state, géométrie 13 items, ordre/type des lanes ou sélecteurs bruts inconnus, lane Volume autre qu'un unique payload brut; `Invalid verified mono volume envelope (...)` pour magic/taille minimale/padding/terminateur, taille ou compteur nul/incohérent, flags/réservé/segments non vérifiés, timestamps non uniques/croissants. Validation complète avant filtre, y compris enveloppe malformée d'une autre piste; aucun résultat partiel ni mutation. |
 | `ValueError` — Clip Groups | Nom vide, NUL ou UTF-8 invalide; groupe absent ou nom déjà défini; `start_samples`/`length_samples` non entier, négatif, nul (durée) ou hors UInt32, ou fin hors UInt32; racines, compteurs, noms UTF-8 ou métadonnées `0x262c`/`0x2428`/`0x2424`/`0x2426` incohérents; template vide hors 48 kHz/enum `0x09`; groupe existant ou piste cible hors profil vide vérifié; prototype non placé/placé plusieurs fois; source audio cible absente ou ambiguë; payload `0x2628`/`0x2523`/`0x2423`/`0x2425` ou queue/flag de macro non conformes; playlist cachée vide/mal formée pour la dissolution ou non vide pour la création audio-backed; enregistrement `0x0002` prototype absent/ambigu; macro visible `00 00 01` dont l'ID ordinal n'existe pas dans `0x262c`. |
@@ -2634,12 +2881,12 @@ de règle/playlist/population et les exceptions natives de save restent propagé
 | `TypeError` / `ValueError` — écriture Pan statique mono | Tous les refus du lecteur et du resolver de cible §10.5 s'appliquent avant mutation. `left` non entier ou booléen : `TypeError`; valeur hors -100..100 : `ValueError`; tout `right` non `None` : `A right Pan channel is not supported by the mono writer.`; cible avec deux conteneurs vides : `Pan writing requires an existing verified static mono lane.`. Aucun ajout de lane ni collapse d'automation; validation des autres pistes même pour une valeur identique. Tous les refus précèdent le remplacement unique. |
 | `TypeError` / `ValueError` — lecture Pan statique gauche/droite | Même validation exacte des noms et refus de resolver Audio/state/Volume/mono §10.5. Nom absent/ambigu : `Track not found in verified Audio pan tracks: ...`. `Unsupported stereo static pan profile (...)` pour conteneur 0x260c/type/geometry/sélecteurs/suffixe non vérifiés; lane non directe/type/payload brut unique inconnu; cible avec longueur autre que 30/header complet/timestamp zéro/terminateur non vérifiés ou valeur hors -100..100. Les deux canaux de toutes les stéréo sont validés avant filtre, même pour une cible mono; automation de la cible et stéréo sans deux lanes refusées sans défaut inventé. Les autres stéréo peuvent porter des courbes valides selon §10.11; erreurs `Unsupported stereo Pan automation profile (...)` / `Invalid verified mono Pan envelope (...)` propagées si invalides. Aucune mutation/résultat partiel. |
 | `TypeError` / `ValueError` — écriture Pan statique stéréo | Tous les refus communs de nom/Audio/state/Volume/mono et de Pan stéréo §10.7/10.8, y compris une autre piste malformée ou un no-op. `left` non entier/booléen ou hors -100..100 comme §10.6; `right` fourni non entier/booléen : `right must be an integer, not bool, or None.` (`TypeError`); hors plage : `right must be within -100..100.` (`ValueError`). right=None conserve la droite après validation complète, sans création de lane. Toutes les préparations des payloads précèdent les affectations; erreur de préparation propagée sans mutation d'un seul canal. Aucun collapse, UI écrite ou save implicite. |
-| `NotImplementedError` | Exactement vingt-et-un sites de refus explicites : piste non vide pour `delete_tracks()`; création de groupe vide au-delà de l'ID 255 dans le trailer vérifié; création audio-backed au-delà de la limite de son trailer vérifié; session contenant plus d'un Clip Group pour la dissolution; groupe de dissolution contenant plus d'une piste; groupe de dissolution imbriqué/avec fade/événement non audio; groupe de dissolution placé zéro ou plusieurs fois au lieu d'une; move avec fade attaché; duplicate avec fade attaché; split avec fade attaché; trim avec fade attaché; taille de record Clip Gain hors 0x16/0x26/0x2e; cible d'enveloppe Clip Gain; delete_clip avec lien crossfade; delete_clip nécessitant compaction de plusieurs géométries; delete_clip avec autre profil de fade attaché que le seul UInt24 fade-out vérifié; trim en place sur playlist contenant un fade; conservation de plages sur playlist contenant un fade; import_audio sur session hors little-endian48k/23.976; import_audio sur playlist cible à fade/macro/layout inconnu; builder dont le tri chronologique inverserait la priorité d'une paire overlapping. Les refus Clip Gain ne modifient aucun record/index; le partage statique est cloné selon §9.3, l'index -1 reçoit un nouveau point selon §9.4. |
+| `NotImplementedError` | Suppression d’une piste non vide; création au-delà de l’ID 255 ou dissolution hors du profil de groupe simple; édition de la géométrie ou du gain d’un Sync Point compact; éditions avec fondu attaché ou géométrie non gérée (§6–7); gain de taille inconnue, setter statique sur courbe ou édition du gain big-endian; import PCM24 hors profil ou playlist cible incompatible; tri du builder inversant la priorité de clips superposés; restrictions d’édition musicale ci-dessus. Les types de cartes incorrects et le suffixe de gain incohérent relèvent de `ValueError`. |
 | `TypeError` / `ValueError` — lecture d'automation Pan mono | Nom non str : TypeError; vide/NUL/UTF-8 invalide/absent/ambigu : ValueError, mêmes erreurs de nom et resolver Audio/state/Volume/conteneurs mono que §10.5. right non booléen : `right must be a bool.`; right=True sur mono : `A mono Pan automation target has no right channel.`. La branche stéréo est décrite séparément en §10.11. `Invalid verified mono Pan envelope (...)` pour magic/taille minimale/padding/terminateur, taille ou count nul/incohérent, flags/segments/réservés non vérifiés, premier sample autre que zéro/ordre non strict/doublons, ou valeur hors -100..100. Toutes les monos validées avant cible, y compris une autre piste malformée; aucune liste tronquée ni mutation. None pour deux conteneurs mono vides valides n'est pas une erreur ni un nom introuvable. |
 | `TypeError` / `ValueError` — lecture d'automation Pan stéréo | Tous les refus communs de nom/Audio/state/Volume et des courbes mono §10.9. right doit être bool; True sur mono : `A mono Pan automation target has no right channel.`. `Unsupported stereo Pan automation profile (...)` pour conteneur/type/sélecteurs/suffixe inconnus, lane non directe/type/payload brut unique invalide. Le décodeur partagé conserve le message historique `Invalid verified mono Pan envelope (...)` pour header/size/count/flags/segments/terminateur/timestamps/valeurs de l'une ou l'autre lane stéréo. Deux lanes obligatoires; toute autre stéréo ou le canal non sélectionné malformé bloque le résultat d'une cible stéréo. Une cible mono garde ses témoins opaques. Pas de liste partielle/default inventé/mutation. |
 | `TypeError` / `ValueError` — remplacement d'automation Pan mono/stéréo | Tous les refus de nom/Audio/state/Volume/conteneurs/enveloppes mono §10.9 et, pour cible stéréo, des deux canaux de toutes les stéréo §10.11/10.12 avant mutation. right non booléen : `right must be a bool.`; True sur mono : `A mono Pan automation target has no right channel.`; absence de lane : `Pan automation writing requires an existing verified lane.`. nodes non iterable/paires chaînes ou octets/mal formées : TypeError; sample non entier ou booléen : TypeError, hors UInt32 : ValueError; timestamp entrant dupliqué : ValueError; pan non entier/booléen : TypeError, hors -100..100 : ValueError; entrée vide : `At least one Pan node is required for replacement.`. Premier timestamp autre que zéro rejeté par le décodeur §10.9. Exceptions natives d'itération/tri/encodage propagées sans mutation; résultat et payload préparés avant une affectation. |
-| `OverflowError` | Offset de bloc sérialisé hors UInt32; payload `PTBlock` hors champ de taille UInt32; bloc dépassant l'espace fichier UInt32; enveloppe Volume ou Pan mono/stéréo reconstruite dépassant la taille de bloc UInt32; timestamp restauré d'un groupe ou fin calculée d'un placement de Clip Group hors UInt64; nouvel index de point Clip Gain hors Int32 signé; nouvel ID de clip, index média de relink ou compteurs de noms physiques hors UInt32. |
+| `OverflowError` | Offset de bloc sérialisé hors UInt32; payload `PTBlock` hors champ de taille UInt32; bloc dépassant l'espace fichier UInt32; enveloppe Volume ou Pan mono/stéréo reconstruite dépassant la taille de bloc UInt32; timestamp restauré d'un groupe ou fin calculée d'un placement de Clip Group hors UInt64; nouvel index Clip Gain hors Int32 signé, dictionnaire trop grand; nouvel ID de clip, index média de relink ou compteurs de noms physiques hors UInt32. |
 | `FileNotFoundError` | Fichier d'entrée absent (propagé nativement); dossier de destination inexistant pour `xor_session()`/`save()`; WAV source ou WAV de remplacement absent, ou dossier du nouveau WAV inexistant pour `relink_clip()`; template/WAV source du builder absent ou parent du dossier de livraison inexistant. |
-| `FileExistsError` | Le chemin du nouveau WAV demandé à `relink_clip()` existe déjà; le dossier cible du builder existe avant l'appel ou apparaît pendant la génération. Aucun écrasement n'est permis. |
-| `PermissionError` et autres `OSError` natifs | Erreur d'ouverture/lecture/création/remplacement du système de fichiers; elles conservent leur sous-type. La recherche facultative dans `Audio Files` est la seule exception : ses `OSError` sont absorbées et la résolution continue avec `0x1004`. |
+| `FileExistsError` | Le chemin du nouveau WAV demandé à `relink_clip()` existe déjà ou apparaît pendant le clonage; le dossier cible du builder existe avant l'appel ou apparaît pendant la génération. Aucun écrasement n'est permis. |
+| `PermissionError` et autres `OSError` natifs | Les erreurs système conservent leur sous-type, y compris un volume POSIX incompatible avec les liens physiques pour publier un WAV. Exceptions : recherche facultative dans `Audio Files` avec repli nominal, et nettoyage du lien temporaire après publication déjà réussie (§6.4, avertissement). |
 | `OSError` explicite | Écriture chiffrée plus courte que la taille attendue. Le fichier temporaire est supprimé et la destination existante reste intacte. |

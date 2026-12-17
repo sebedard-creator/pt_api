@@ -65,10 +65,13 @@ class FillAnonymousPlaylistTests(unittest.TestCase):
                 for p in main.items[1::2]:
                     p.items[0] = bytearray(8)
                 missing = len(main.items[1::2])
+                expanded = [name for name, width in zip(names, widths) for _ in range(width)]
+                original = snapshot(s)
+                self.assertEqual(s.get_tracks(), expanded)
+                self.assertEqual(snapshot(s), original)
                 untouched = snapshot(s)[1:]
                 self.assertEqual(s.fill_anonymous_playlist_names(), missing)
                 self.assertEqual(snapshot(s)[1:], untouched)
-                expanded = [name for name, width in zip(names, widths) for _ in range(width)]
                 self.assertEqual(s.get_tracks(), expanded)
                 self.assertEqual([r['track'] for r in s.get_volume_automation()], list(names))
                 self.assertEqual(s.fill_anonymous_playlist_names(), 0)

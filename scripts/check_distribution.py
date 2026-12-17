@@ -2,9 +2,18 @@
 import ast
 from email.parser import BytesParser
 from pathlib import Path
+import re
 import sys
 import tarfile
 import zipfile
+
+
+def _normalized_project_name(value):
+    """Compare valid distribution names per the PyPA normalization spec."""
+    if not isinstance(value, str) or re.fullmatch(
+            r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?", value) is None:
+        return None
+    return re.sub(r"[-_.]+", "-", value).lower()
 
 
 def check(folder):
@@ -44,12 +53,13 @@ def check(folder):
             if len(matches) != 1 or data[matches[0]] != (root / filename).read_bytes():
                 raise ValueError('Missing or modified distribution notice: ' + filename)
         for name in data:
-            parts = name.replace('\\', '/').split('/')
-            if (Path(name).suffix.lower() in ('.ptx', '.wav', '.aif', '.aiff', '.mxf', '.pyc')
-                or '.env' in parts or '.git' in parts or '__pycache__' in parts):
+            parts = name.lower().replace('\\', '/').split('/')
+            if (Path(parts[-1]).suffix in ('.ptx', '.ptf', '.mid', '.midi', '.wav',
+                                          '.aif', '.aiff', '.mxf', '.aaf', '.pyc')
+                    or {'.env', '.git', '__pycache__', 'fixtures'}.intersection(parts)):
                 raise ValueError('Private media/configuration/cache included: ' + name)
         metadata = BytesParser().parsebytes(data[metadata_name])
-        if (metadata['Name'] != 'pt_api' or metadata['Version'] != versions[0]
+        if (_normalized_project_name(metadata['Name']) != 'pt-api' or metadata['Version'] != versions[0]
             or metadata['License'] != 'LGPL-2.1-or-later'
             or metadata['Requires-Python'] != '>=3.8' or metadata.get_all('Requires-Dist')):
             raise ValueError('Distribution metadata disagrees with the audited package contract.')

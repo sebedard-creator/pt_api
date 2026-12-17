@@ -15,13 +15,18 @@ def make_clip(name="CLIP", length=1_000, clip_id=0):
     payload = bytearray(struct.pack("<I", len(name_bytes)) + name_bytes)
     selector = b"\x40" if length > 0xFFFFFF else b"\x30"
     payload.extend(b"\x00\x00" + selector + b"\x44\x00")
-    payload.extend(struct.pack("<I", length))
-    payload.extend(b"\x00" * 50)
+    payload.extend(length.to_bytes(selector[0] >> 4, "little"))
+    payload.extend(bytes(8))
+    payload.extend(bytes.fromhex("feff00000000ffff04000400") + bytes(21))
+    payload.extend(struct.pack("<iH", -1, 0))
 
     definition_payload = bytearray(48)
+    definition_payload[22] = 0xff
     struct.pack_into("<I", definition_payload, 0, clip_id)
+    media = bytearray(104)
+    struct.pack_into("<I", media, 96, clip_id)
     b2628 = make_block(4, 0x2628, [payload])
-    return make_block(11, 0x2629, [b2628, definition_payload])
+    return make_block(11, 0x2629, [b2628, definition_payload, make_block(1, 0x4403, []), media])
 
 
 def make_event(clip_id=0, timestamp=10_000, muted=False, event_type=0x03):
@@ -83,6 +88,16 @@ def clip_payload(definition):
 
 
 class TrimmingTests(unittest.TestCase):
+    def test_tail_trim_preserves_distinct_time_references_including_user_sentinel(self):
+        session, clip_list, _ = make_session()
+        raw = clip_payload(clip_list.items[1])
+        struct.pack_into("<II", raw, 4 + len("CLIP") + 8, 12345, 0xffffffff)
+        session.trim_clip_end("CLIP", 100)
+        after = clip_payload(clip_list.items[2])
+        a = 4 + len("CLIP-tE")
+        self.assertEqual(int.from_bytes(after[a + 5:a + 8], "little"), 900)
+        self.assertEqual(struct.unpack_from("<II", after, a + 8), (12345, 0xffffffff))
+
     def test_trim_start_updates_count_id_offset_length_and_muted_event(self):
         session, clip_list, event = make_session(muted=True)
 
@@ -95,10 +110,11 @@ class TrimmingTests(unittest.TestCase):
         ]
         self.assertEqual(struct.unpack_from("<I", clip_list.items[0], 0)[0], 2)
         self.assertEqual(len(definitions), 2)
-        self.assertEqual(struct.unpack_from("<I", definitions[1].items[1], 0)[0], 1)
+        self.assertEqual(struct.unpack_from("<I", definitions[1].items[1], 0)[0], 0)
         identity = definitions[1].items[1]
-        self.assertEqual(identity[28] >> 4, 4)
-        self.assertEqual(identity[30] >> 6, 2)
+        self.assertEqual(identity[22], 0xff)
+        self.assertEqual(identity[29] >> 4, 4)
+        self.assertEqual(identity[31] >> 6, 2)
 
         timeline_payload = event_payload(event)
         self.assertEqual(timeline_payload[0], 1)
@@ -124,7 +140,7 @@ class TrimmingTests(unittest.TestCase):
         ]
         self.assertEqual(struct.unpack_from("<I", clip_list.items[0], 0)[0], 2)
         self.assertEqual(len(definitions), 2)
-        self.assertEqual(struct.unpack_from("<I", definitions[1].items[1], 0)[0], 1)
+        self.assertEqual(struct.unpack_from("<I", definitions[1].items[1], 0)[0], 0)
 
         timeline_payload = event_payload(event)
         self.assertEqual(struct.unpack_from("<I", timeline_payload, 2)[0], 1)
@@ -134,7 +150,7 @@ class TrimmingTests(unittest.TestCase):
         name_len = struct.unpack_from("<I", payload, 0)[0]
         offset = 4 + name_len
         self.assertEqual(struct.unpack_from("<H", payload, offset)[0], 0x0001)
-        self.assertEqual(struct.unpack_from("<I", payload, offset + 5)[0], 900)
+        self.assertEqual(int.from_bytes(payload[offset + 5:offset + 8], "little"), 900)
 
     def test_trim_start_uses_uint32_length_selector(self):
         session, clip_list, event = make_session(clip_length=17_280_000)
@@ -219,6 +235,7 @@ class TrimmingTests(unittest.TestCase):
         offset = 4 + name_len
         self.assertEqual(int.from_bytes(final_payload[offset + 5:offset + 8], "little"), 100)
         self.assertEqual(int.from_bytes(final_payload[offset + 8:offset + 11], "little"), 800)
+        self.assertEqual(struct.unpack_from("<II", final_payload, offset + 11), (10100, 10100))
         self.assertEqual(struct.unpack_from("<Q", event_payload(event), 7)[0], 10_100)
 
     def test_existing_generated_name_gets_a_unique_suffix(self):
@@ -280,7 +297,7 @@ class TrimmingTests(unittest.TestCase):
             session._removed_offsets.append(123)
             raise RuntimeError("late failure")
 
-        session.create_subclip = fail_after_mutation
+        session._create_subclip = fail_after_mutation
         with self.assertRaisesRegex(RuntimeError, "late failure"):
             session.trim_clip_start("CLIP", 100)
 

@@ -102,6 +102,10 @@ class ImportAudioTests(unittest.TestCase):
             self.assertIs(self.s._root_blocks(content)[0].items, items)
         self.assertEqual(self.wav.read_bytes(), wav)
 
+    def test_import_cannot_silently_activate_an_unrelated_orphan(self):
+        self.s.root_items.append(block(1, 0x2428, [event(1, 1000)]))
+        self.unchanged(self.invoke, ValueError)
+
     def test_append_unicode_name_placement_preserves_old_objects_wav_and_metadata(self):
         old = self.s._root_blocks(0x262a)[0].items[1]
         old_event = self.s._validated_main_playlists()[0][2][0]

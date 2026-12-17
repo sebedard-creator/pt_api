@@ -2,8 +2,9 @@ import struct
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-from pt_api import PTBlock, ProToolsSession
+from pt_api import PTBlock, ProToolsSession, _clone_pro_tools_wave, _publish_new_wave
 
 
 def block(block_type, content_type, items):
@@ -336,6 +337,213 @@ def read_chunk(path, wanted):
 
 
 class RelinkTests(unittest.TestCase):
+    def test_relink_matches_in_samples_but_never_rewrites_read_only_placements(self):
+        from tests.test_tempo_gain_170 import make_musical_session
+
+        for profile in ("tick", "alternate", "loop", "old"):
+            with self.subTest(profile=profile), tempfile.TemporaryDirectory() as directory:
+                session, umid = make_session()
+                event = session.root_items[2].items[1].items[1]
+                event.block_type = 3
+                data = event.items[0].items[0]
+                if profile == "tick":
+                    session.root_items.extend(make_musical_session().root_items)
+                    struct.pack_into("<Q", data, 7, (1 << 62) + 10**12 + 40_000)
+                elif profile == "alternate":
+                    data[15] = 1
+                elif profile == "old":
+                    event.block_type = 2
+                    event.items[1].pop()
+                else:
+                    data[19:29] = bytes.fromhex("015a02003b0000002b24")
+                    data.extend(bytes(66))
+                before = [b.to_bytes()[0] for b in session.root_items]
+                row, = session.get_timeline_clips(False)
+                self.assertEqual(row["start_samples"], 1000)
+                args = ("Audio 1", "Audio 1_01", row["start_samples"])
+                status = session.get_relink_write_status(*args)
+                self.assertFalse(status["supported"])
+                self.assertEqual(status["code"], "unsupported_placement")
+                source = Path(directory) / "Audio 1_01.wav"
+                destination = Path(directory) / "Audio 1_02.wav"
+                write_pro_tools_wave(source, source.stem, umid)
+                with self.assertRaises(NotImplementedError):
+                    session.relink_clip(*args, destination.stem, source, destination)
+                self.assertFalse(destination.exists())
+                self.assertEqual([b.to_bytes()[0] for b in session.root_items], before)
+
+    def test_unrelated_alternate_placement_stays_byte_identical_during_relink(self):
+        session, umid = make_session()
+        playlist = session.root_items[2].items[1]
+        extra = timeline_event(60_000)
+        extra.block_type = 3
+        extra.items[0].items[0][15] = 1
+        playlist.items.append(extra)
+        struct.pack_into("<I", playlist.items[0], 4 + len(b"Audio 1"), 2)
+        before = extra.to_bytes()[0]
+        args = ("Audio 1", "Audio 1_01", 1000)
+        self.assertTrue(session.get_relink_write_status(*args)["supported"])
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "Audio 1_01.wav"
+            destination = Path(directory) / "Audio 1_02.wav"
+            write_pro_tools_wave(source, source.stem, umid)
+            session.relink_clip(*args, destination.stem, source, destination)
+        self.assertEqual(extra.to_bytes()[0], before)
+        self.assertEqual([row["clip_name"] for row in session.get_timeline_clips()],
+                         ["Audio 1_02", "Audio 1_01"])
+
+    def test_concurrent_wav_creation_does_not_overwrite_or_retarget(self):
+        session, umid = make_session(source_time_reference=800)
+        before = [item.to_bytes()[0] for item in session.root_items]
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "Audio 1_01.wav"
+            target = Path(folder) / "Audio 1_02.wav"
+            write_pro_tools_wave(source, source.stem, umid, time_reference=800)
+            original = source.read_bytes()
+
+            def clone_then_compete(*args):
+                result = _clone_pro_tools_wave(*args)
+                target.write_bytes(b"another process")
+                return result
+
+            with patch("pt_api._clone_pro_tools_wave", side_effect=clone_then_compete):
+                with self.assertRaises(FileExistsError):
+                    session.relink_clip("Audio 1", source.stem, 1000, target.stem, source, target)
+            self.assertEqual(target.read_bytes(), b"another process")
+            self.assertEqual(source.read_bytes(), original)
+            self.assertEqual({source, target}, set(Path(folder).iterdir()))
+        self.assertEqual(before, [item.to_bytes()[0] for item in session.root_items])
+        self.assertEqual(session._removed_offsets, [])
+
+    def test_new_definition_cannot_reuse_the_original_clip_name(self):
+        session, umid = make_session(source_time_reference=800)
+        before = [item.to_bytes()[0] for item in session.root_items]
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "Audio 1_01.wav"
+            target = Path(folder) / "Audio 1_02.wav"
+            write_pro_tools_wave(source, source.stem, umid, time_reference=800)
+            with patch("pt_api._clone_pro_tools_wave") as clone:
+                with self.assertRaisesRegex(ValueError, "already exists"):
+                    session.relink_clip("Audio 1", source.stem, 1000, source.stem, source, target)
+                clone.assert_not_called()
+            self.assertEqual([source], list(Path(folder).iterdir()))
+        self.assertEqual(before, [item.to_bytes()[0] for item in session.root_items])
+
+    def test_posix_new_wav_uses_exclusive_publish_and_never_falls_back_to_replace(self):
+        with patch("pt_api.os") as filesystem:
+            filesystem.name = "posix"
+            filesystem.link.side_effect = FileExistsError
+            with self.assertRaises(FileExistsError):
+                _publish_new_wave("prepared", "final")
+            filesystem.link.assert_called_once_with("prepared", "final")
+            filesystem.replace.assert_not_called()
+            filesystem.rename.assert_not_called()
+            filesystem.unlink.assert_not_called()
+
+    def test_cleanup_failure_after_successful_link_does_not_report_failed_publish(self):
+        with patch("pt_api.os") as filesystem:
+            filesystem.name = "posix"
+            filesystem.unlink.side_effect = PermissionError
+            with self.assertLogs("pt_api", level="WARNING"):
+                _publish_new_wave("prepared", "final")
+            filesystem.link.assert_called_once_with("prepared", "final")
+            filesystem.unlink.assert_called_once_with("prepared")
+
+    def test_media_blockers_are_rejected_before_attempting_wav_clone(self):
+        for defect in ("virtual173", "zero181", "identity", "sentinel", "short_info",
+                       "short_tail", "duplicate_tail", "reversed", "counters"):
+            with self.subTest(defect=defect), tempfile.TemporaryDirectory() as directory:
+                session, umid = make_session(
+                    source_time_reference=800,
+                    virtual_source_offset=0 if defect == "zero181" else 100,
+                    detail_header_length={"virtual173": 173, "zero181": 181}.get(defect),
+                )
+                cat, entries, names, _, _ = session._validated_physical_audio_catalog()
+                identity = session._root_blocks(0x262a)[0].get_all_blocks(0x2629)[0].items[1]
+                detail = entries[0].get_all_blocks(0x2106)[0]
+                if defect == "identity":
+                    identity[0] = 3
+                elif defect == "sentinel":
+                    identity[22] = 0
+                elif defect == "short_info":
+                    cat.get_all_blocks(0x1001)[0].items[0].pop()
+                elif defect == "short_tail":
+                    detail.items[-1].pop()
+                elif defect == "duplicate_tail":
+                    detail.items.append(bytes(58))
+                elif defect == "reversed":
+                    detail.items.reverse()
+                elif defect == "counters":
+                    names.items[0][0] += 1
+                args = ("Audio 1", "Audio 1_01", 1000)
+                before = [item.to_bytes()[0] for item in session.root_items]
+                self.assertFalse(session.get_relink_write_status(*args)["supported"])
+                source = Path(directory) / "Audio 1_01.wav"
+                destination = Path(directory) / "Audio 1_02.wav"
+                write_pro_tools_wave(source, source.stem, umid, time_reference=800)
+                wav = source.read_bytes()
+                with patch("pt_api._clone_pro_tools_wave") as clone:
+                    with self.assertRaises(ValueError):
+                        session.relink_clip(*args, "Audio 1_02", source, destination)
+                    clone.assert_not_called()
+                self.assertEqual([source], list(Path(directory).iterdir()))
+                self.assertEqual(source.read_bytes(), wav)
+                self.assertEqual([item.to_bytes()[0] for item in session.root_items], before)
+
+    def test_preflight_never_advertises_unwritable_reference_geometry(self):
+        for case in ("no_virtual_field", "truncated", "negative", "overflow",
+                     "before_source", "late", "root_mismatch", "nonflat"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
+                start = {"late": 2**32, "before_source": 99, "overflow": 0xffffffff}.get(case, 1000)
+                session, umid = make_session(
+                    start_samples=start, source_time_reference=800,
+                    virtual_source_offset=None if case == "root_mismatch" else 100)
+                block = session._root_blocks(0x262a)[0].get_all_blocks(0x2628)[0]
+                raw = block.items[0]
+                a = 4 + struct.unpack_from("<I", raw)[0]
+                # Widths in this fixture: UInt16 offset + UInt24 length.
+                if case == "no_virtual_field": raw[a + 4] = 0
+                elif case == "truncated": del raw[a + 13:]
+                elif case == "negative": struct.pack_into("<I", raw, a + 10, 799)
+                elif case == "overflow": struct.pack_into("<I", raw, a + 10, 901)
+                elif case == "root_mismatch": raw[a + 8] ^= 1
+                elif case == "nonflat": block.items.append(bytearray(1))
+                before = [item.to_bytes()[0] for item in session.root_items]
+                args = ("Audio 1", "Audio 1_01", start)
+                status = session.get_relink_write_status(*args)
+                self.assertFalse(status["supported"])
+                self.assertEqual([item.to_bytes()[0] for item in session.root_items], before)
+                source = Path(directory) / "Audio 1_01.wav"
+                destination = Path(directory) / "Audio 1_02.wav"
+                write_pro_tools_wave(source, source.stem, umid, time_reference=800)
+                original_wav = source.read_bytes()
+                with self.assertRaises((ValueError, OverflowError)):
+                    session.relink_clip(*args, "Audio 1_02", source, destination)
+                self.assertFalse(destination.exists())
+                self.assertEqual(source.read_bytes(), original_wav)
+                self.assertEqual([item.to_bytes()[0] for item in session.root_items], before)
+
+    def test_zero_offset_virtual_clip_still_requires_verified_media(self):
+        for size, expected in ((151, True), (173, False)):
+            s, _ = make_session(virtual_source_offset=0, detail_header_length=size)
+            status = s.get_relink_write_status("Audio 1", "Audio 1_01", 1000)
+            self.assertEqual(status["supported"], expected)
+            self.assertEqual(status["code"], "not_virtual_media" if expected else "premiere_virtual_media")
+
+    def test_preflight_bad_catalogue_or_identity_returns_negative_status(self):
+        for case in ("count", "identity", "ordinal", "unknown_header"):
+            s, _ = make_session(virtual_source_offset=120)
+            cat = s._root_blocks(0x1004)[0]
+            if case == "count": cat.items[0][0] += 1
+            elif case == "ordinal": cat.get_all_blocks(0x1003)[0].items[0][0] += 1
+            elif case == "identity": s._root_blocks(0x262a)[0].get_all_blocks(0x2629)[0].items[1].pop()
+            elif case == "unknown_header":
+                payload = s._root_blocks(0x262a)[0].get_all_blocks(0x2628)[0].items[0]
+                payload[4 + struct.unpack_from("<I", payload)[0] + 2] = 0xff
+            before = [item.to_bytes()[0] for item in s.root_items]
+            self.assertFalse(s.get_relink_write_status("Audio 1", "Audio 1_01", 1000)["supported"], case)
+            self.assertEqual([item.to_bytes()[0] for item in s.root_items], before)
+
     def test_uint8_reader_extension_does_not_authorize_relink(self):
         session, umid = make_session(virtual_source_offset=100)
         raw = session._root_blocks(0x262a)[0].get_all_blocks(0x2628)[0].items[0]
@@ -649,6 +857,50 @@ class RelinkTests(unittest.TestCase):
         self.assertEqual(len(timeline), 1)
         self.assertEqual(repr(session.root_items), before)
 
+    def test_hidden_dangling_event_cannot_be_purged_or_reactivated_by_relink(self):
+        session, umid = make_session()
+        ghost = timeline_event(2000)
+        struct.pack_into("<I", ghost.items[0].items[0], 2, 1)
+        session.root_items.append(block(1, 0x2428, [ghost]))
+        args = ("Audio 1", "Audio 1_01", 1000)
+        before = [item.to_bytes()[0] for item in session.root_items]
+        self.assertFalse(session.get_relink_write_status(*args)["supported"])
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "Audio 1_01.wav"
+            destination = Path(directory) / "Audio 1_02.wav"
+            write_pro_tools_wave(source, source.stem, umid)
+            with self.assertRaisesRegex(ValueError, "dangling audio event"):
+                session.relink_clip(*args, "Audio 1_02", source, destination)
+            self.assertFalse(destination.exists())
+        self.assertEqual([item.to_bytes()[0] for item in session.root_items], before)
+
+    def test_relink_never_purges_or_retargets_a_terminal_type_03_fade(self):
+        session, umid = make_session()
+        playlist = session._root_blocks(0x1054)[0].items[1]
+        fade = timeline_event(49_000)
+        fade.block_type = 3
+        struct.pack_into("<I", fade.items[0].items[0], 2, 1)
+        fade.items[1] = bytearray(b"\x01\x01\x01")
+        before = fade.to_bytes()[0]
+        playlist.items.append(fade)
+        struct.pack_into("<I", playlist.items[0], 4 + len(b"Audio 1"), 2)
+        out = bytes.fromhex("000000000022000080258025020100000000000000000000000000")
+        session.root_items.append(block(1, 0x2630, [
+            struct.pack("<I", 2), block(2, 0x262F, [bytes(22)]), block(2, 0x262F, [out])
+        ]))
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "Audio 1_01.wav"
+            destination = Path(directory) / "Audio 1_02.wav"
+            write_pro_tools_wave(source, source.stem, umid)
+            session.relink_clip("Audio 1", source.stem, 1000, destination.stem,
+                                source, destination)
+        self.assertIn(fade, playlist.items)
+        self.assertEqual(fade.to_bytes()[0], before)
+        rows = session.get_timeline_clips()
+        self.assertEqual([(r["clip_name"], r["is_fade"], r["end_samples"]) for r in rows],
+                         [("Audio 1_02", False, 49_000), ("Audio 1_02", True, 49_000)])
+        self.assertEqual(len(session.get_timeline_clips(False)), 1)
+
     def test_relink_removes_a_dangling_event_before_its_id_can_be_reused(self):
         session, source_umid = make_session(source_time_reference=800)
         playlist = session._root_blocks(0x1054)[0].items[1]
@@ -745,6 +997,8 @@ class RelinkTests(unittest.TestCase):
                 if isinstance(item, (bytes, bytearray)) and len(item) == 104
             )
             self.assertEqual(struct.unpack_from("<I", media_link, 96)[0], 256)
+            (_, _, identity), _ = session._validated_2629_fixed_records(definitions[-1])
+            self.assertEqual(struct.unpack_from("<I", identity)[0], 256)
             self.assertEqual(
                 session.get_timeline_clips(include_fades=False)[0][
                     "physical_filename"

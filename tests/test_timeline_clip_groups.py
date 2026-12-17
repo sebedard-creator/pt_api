@@ -130,6 +130,56 @@ def writable_group_session():
 
 
 class TimelineClipGroupTests(unittest.TestCase):
+    def test_split_group_span_is_independent_of_the_source_offset(self):
+        groups = []
+        events = []
+        for i, (offset, length) in enumerate(((0, 1_664_256), (1_664_256, 2_004_974))):
+            stamp = 172_972_800 + offset
+            raw = bytearray(struct.pack("<I", 1) + b"G")
+            raw.extend(bytes.fromhex("0150304408"))
+            raw.extend((10**12 + offset).to_bytes(5, "little"))
+            raw.extend(length.to_bytes(3, "little"))
+            raw.extend(struct.pack("<II", stamp, stamp))
+            raw.extend(b"\xff" * 8 + bytes.fromhex("feff00000000ffff04000400"))
+            raw.extend(struct.pack("<I", 1))
+            groups.append(block(1, 0x262b, [block(4, 0x2628, [raw])]))
+            events.append(timeline_event(i, stamp))
+        s = make_session(groups, [playlist("T", events)])
+        before = [b.to_bytes()[0] for b in s.root_items]
+        left, right = s.get_timeline_clip_groups()
+        self.assertEqual(left["end_samples"], right["start_samples"])
+        self.assertEqual(right["end_samples"] - left["start_samples"], 3_669_230)
+        self.assertNotEqual(s.get_clips()[0]["src_offset"], s.get_clips()[1]["src_offset"])
+        self.assertEqual([b.to_bytes()[0] for b in s.root_items], before)
+        s = make_session(groups[:1], [playlist("T", events[:1])])
+        with self.assertRaisesRegex(NotImplementedError, "reading only"):
+            s.delete_clip_group("G")
+        # Failed edits restore the session's snapshot, not the original object identities.
+        attrs = s.root_items[0].items[1].items[0]
+        attrs.block_type = 5
+        with self.assertRaisesRegex(ValueError, "split Clip Group"):
+            s.get_clips()
+        attrs.block_type = 4
+        attrs.items[0].pop()
+        with self.assertRaisesRegex(ValueError, "split Clip Group"):
+            s.get_timeline_clip_groups()
+
+    def test_alternate_group_discriminator_does_not_use_the_audio_namespace(self):
+        from tests.test_timeline_read import definition
+
+        macro = timeline_event(0, 10, tail=b"\x00\x01\x01")
+        macro.items[0].block_type = 10
+        macro.items[0].items[0][16:20] = b"\xfe\xff\x01\x00"
+        s = make_session([group_definition("GROUP", 336_000)], [playlist("T", [macro])])
+        s.root_items.append(block(1, 0x262a, [bytearray(struct.pack("<I", 1)), definition("AUDIO")]))
+        self.assertEqual(s.get_timeline_clips(), [])
+        self.assertEqual(s.get_timeline_clip_groups()[0]["group_name"], "GROUP")
+        with self.assertRaisesRegex(ValueError, "alternate Clip Group"):
+            s.mute_clip("AUDIO")
+        macro.items[0].items[0][18] = 0
+        self.assertEqual(s.get_timeline_clip_groups(), [])
+        self.assertEqual(s.get_timeline_clips()[0]["clip_name"], "AUDIO")
+
     def test_returns_each_placement_with_track_samples_and_timecodes(self):
         session = make_session(
             groups=[

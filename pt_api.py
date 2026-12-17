@@ -24,11 +24,12 @@ import math
 import os
 import struct
 from collections.abc import Mapping
+from fractions import Fraction
 
 
 logger = logging.getLogger(__name__)
 
-__version__ = "1.6.3"
+__version__ = "1.7.0"
 
 
 _TEMPLATE_AUDIO_IEEE_FLOAT_SUBFORMAT = bytes.fromhex(
@@ -676,6 +677,24 @@ def _clone_pro_tools_wave(
     }
 
 
+def _publish_new_wave(temporary_path, destination):
+    """Publish a complete sibling WAV without replacing a concurrent output."""
+    if os.name == "nt":
+        # Unlike os.replace(), Windows rename fails on an occupied name.
+        os.rename(temporary_path, destination)
+        return
+    # POSIX rename may overwrite another process's output. Link creation
+    # instead fails atomically if the name (even a dangling symlink) exists.
+    os.link(temporary_path, destination)
+    try:
+        os.unlink(temporary_path)
+    except OSError:
+        # Publication has already succeeded. Do not roll back the in-memory
+        # relink and abandon its new WAV solely because cleanup failed.
+        logger.warning("Published WAV; could not remove temporary link %s",
+                       temporary_path, exc_info=True)
+
+
 def _validate_ptx_header(data):
     """Validate the unencrypted 20-byte PTX envelope before body processing."""
     if not isinstance(data, (bytes, bytearray)):
@@ -872,64 +891,43 @@ class TimecodeEngine:
             sample_numerator, sample_denominator = self.sample_rate.as_integer_ratio()
         return rate_numerator * sample_denominator, rate_denominator * sample_numerator
 
+    def _format_frames(self, frames):
+        """Format an integer frame count directly, with no sample rounding."""
+        nominal = self._nominal_fps()
+        drop = self._drop_frame_count()
+        if drop:
+            # Ten-minute groups have nine shortened minutes.
+            tens, remainder = divmod(frames, 600 * nominal - 9 * drop)
+            short_minutes = max(0, remainder - drop) // (60 * nominal - drop)
+            frames += drop * (9 * tens + short_minutes)
+        seconds, ff = divmod(frames, nominal)
+        minutes, ss = divmod(seconds, 60)
+        hh, mm = divmod(minutes, 60)
+        return f"{hh:02d}:{mm:02d}:{ss:02d}:{ff:02d}"
+
+    def _position_frames(self, hh, mm, ss, ff):
+        nominal = self._validate_components(hh, mm, ss, ff, position=True)
+        minutes = 60 * hh + mm
+        return ((60 * minutes + ss) * nominal + ff
+                - self._drop_frame_count() * (minutes - minutes // 10))
+
     def samples_to_timecode(self, samples):
         if isinstance(samples, bool) or not isinstance(samples, int):
             raise TypeError("Sample position must be an integer.")
         if samples < 0:
             raise ValueError("Sample position cannot be negative.")
-        _, is_df = self.get_frame_rate()
-        nominal_fps = self._nominal_fps()
-            
         try:
             rate_numerator, rate_denominator = self._conversion_ratio()
-            actual_frames = self._round_ratio(samples * rate_numerator, rate_denominator)
-
-            if not is_df:
-                total_frames = actual_frames
-                ff = total_frames % nominal_fps
-                ss = (total_frames // nominal_fps) % 60
-                mm = (total_frames // (nominal_fps * 60)) % 60
-                hh = total_frames // (nominal_fps * 3600)
-            else:
-                # Two/four/eight labels are omitted at nominals 30/60/120.
-                drop_frames = self._drop_frame_count()
-                frames_per_ten_minutes = 600 * nominal_fps - 9 * drop_frames
-                frames_per_drop_minute = 60 * nominal_fps - drop_frames
-                frames = actual_frames
-                decades, remainder = divmod(frames, frames_per_ten_minutes)
-                frames += 9 * drop_frames * decades
-                if remainder >= drop_frames:
-                    frames += drop_frames * (
-                        (remainder - drop_frames) // frames_per_drop_minute
-                    )
-
-                ff = frames % nominal_fps
-                ss = (frames // nominal_fps) % 60
-                mm = (frames // (60 * nominal_fps)) % 60
-                hh = frames // (3600 * nominal_fps)
+            frames = self._round_ratio(samples * rate_numerator, rate_denominator)
+            return self._format_frames(frames)
         except OverflowError as exc:
             raise ValueError("Sample position exceeds the timecode conversion range.") from exc
-            
-        return f"{hh:02d}:{mm:02d}:{ss:02d}:{ff:02d}"
 
     def timecode_to_samples(self, hh, mm, ss, ff):
-        nominal_fps = self._validate_components(hh, mm, ss, ff, position=True)
-        _, is_df = self.get_frame_rate()
-
+        frames = self._position_frames(hh, mm, ss, ff)
         try:
-            if not is_df:
-                total_frames = (hh * 3600 + mm * 60 + ss) * nominal_fps + ff
-                rate_numerator, rate_denominator = self._conversion_ratio()
-                return self._round_ratio(total_frames * rate_denominator, rate_numerator)
-            else:
-                total_minutes = hh * 60 + mm
-                nominal_frames = (total_minutes * 60 + ss) * nominal_fps + ff
-                dropped = self._drop_frame_count() * (
-                    total_minutes - total_minutes // 10
-                )
-                actual_frames = nominal_frames - dropped
-                rate_numerator, rate_denominator = self._conversion_ratio()
-                return self._round_ratio(actual_frames * rate_denominator, rate_numerator)
+            rate_numerator, rate_denominator = self._conversion_ratio()
+            return self._round_ratio(frames * rate_denominator, rate_numerator)
         except OverflowError as exc:
             raise ValueError("Timecode position exceeds the sample conversion range.") from exc
 
@@ -952,15 +950,40 @@ FLAT_PTX_CONTENT_TYPES = frozenset({
     0x0002,  # Root pointer table.
     0x1028,  # Session sample rate.
     0x104F,  # Timeline event payload.
+    0x2000,  # MIDI chunks (MdChun/MdNLB), not nested PTX blocks.
     0x204D,  # Session frame rate.
+    0x2028,  # Framed musical tempo records, not nested PTBlock headers.
+    0x2029,  # Meter records and their bar mirrors.
     0x260A,  # Volume automation envelope.
     0x262F,  # Fade geometry.
     0x2637,  # Clip Gain point dictionary.
 })
-# The leading UInt32 in a track map is a playlist count, never a child
-# header. Counts such as 90 (5A 00 00 00) otherwise form plausible false
-# blocks when combined with the following playlist header.
-RAW_PREFIX_PTX_CONTENT_TYPES = {0x1054: 4}
+# The leading UInt32 of these native lists is a count, never a child
+# header. With a large list, e.g. 90 (5A 00 00 00), the bytes of the next
+# real child can otherwise make a plausible false block.
+RAW_PREFIX_PTX_CONTENT_TYPES = dict.fromkeys((
+    0x1004, 0x1006, 0x1015, 0x1018, 0x1054, 0x1055, 0x1058, 0x2424, 0x2426,
+    0x2603, 0x2624, 0x262a, 0x262c, 0x262e, 0x2630, 0x2634,
+), 4)
+
+# Tempo layout research shared by KatzZero (GitHub issues #4/#6 and PR #7).
+# Framing, conversion origin, meter mirrors and write fields corroborated on
+# controlled native sessions. Musical ticks are NOT generally samples * 40.
+_MUSICAL_ZERO_TICKS = 1_000_000_000_000
+_TICKS_PER_QUARTER = 960_000
+_MUSICAL_WRITE_RATES = (44_100, 48_000)
+_TICK_ANCHOR_FLAG = 1 << 62
+_TEMPO_RECORD_TEMPLATE = bytes.fromhex(
+    "436f6e737401002e000000544d530100140000000001000000000000000000"
+    "10a5d4e800000000010000000000005e4000a60e00000000000000000000"
+)
+_METER_RECORD_TAIL = bytes.fromhex("01000300000000000200000003000000")
+
+# The high nibble is the source-offset width, not a general layout permit.
+# Native UInt8 offsets (0x1001) are readable but not a verified relink profile.
+_RELINK_SOURCE_FLAGS = frozenset((0x0000, 0x0001, 0x2000, 0x2001, 0x3000, 0x3001, 0x4001))
+_AUDIO_SOURCE_FLAGS = _RELINK_SOURCE_FLAGS | {0x1001}
+_STATIC_GAIN_HEADER = bytes.fromhex("0146010016000000000001000000040000000000000000000000")
 
 def u_endian_read2(buf, offset, is_bigendian):
     fmt = ">H" if is_bigendian else "<H"
@@ -1105,6 +1128,1151 @@ class PTBlock:
         finally:
             ancestors.remove(identity)
 
+class _PointerTable:
+    """Native 0x0002 groups. Positions below are relative to its raw payload."""
+
+    @classmethod
+    def parse(cls, data):
+        # Early/synthetic tables with only isolated records lack the native
+        # group header. Never retry a recognized but invalid table as a scan.
+        if len(data) < 8:
+            return None
+        first_path = data[8:14] == b"\x03\x00\xff\xff\xff\xff"
+        if data[4:8] != b"\x01\x00\x00\x00" and not first_path:
+            return None
+        return cls(data)
+
+    def __init__(self, data):
+        # A group's key is a path of (content, parent, flag, ordinal).
+        # The lists after it are independent of the number of path items.
+        self.groups = []
+        self.records = []
+        self.parents = []
+        self.targets = []
+        self.single = []
+        self.damaged_header = False
+        self.collisions = []
+        size = len(data)
+        count, = struct.unpack_from("<I", data)
+        if not count or count > (size - 4) // 19:
+            raise ValueError("Invalid native 0x0002 group count.")
+        pos = 4
+        for group in range(count):
+            if pos + 4 > size:
+                raise ValueError("Truncated native 0x0002 path count.")
+            start = pos
+            depth, = struct.unpack_from("<I", data, pos)
+            if group == 0 and depth != 1:
+                # An older writer scanned every 4-byte window for offsets.
+                # A real block at 0x30000 could cause bytes 6..7 of the
+                # initial path depth to be overwritten on relocation. Read
+                # this narrow historical case only with a fully valid tail.
+                if (data[4:6] == b"\x01\x00"
+                        and data[8:19] == b"\x03\x00" + b"\xff"*4 + bytes(5)):
+                    self.damaged_header = True
+                    self.collisions.append(6)
+                    depth = 1
+                else:
+                    raise ValueError("Invalid native 0x0002 initial path.")
+            pos += 4
+            if not depth or depth > (size - pos - 4) // 11:
+                raise ValueError("Invalid native 0x0002 path depth.")
+            for level in range(depth):
+                parent, flag = struct.unpack_from("<IB", data, pos + 2)
+                if (level == 0) != (parent == 0xffffffff) or flag not in (0, 1):
+                    raise ValueError("Invalid native 0x0002 parent or selector.")
+                if level:
+                    self.parents.append(pos + 2)
+                pos += 11
+            entries, = struct.unpack_from("<I", data, pos)
+            count_pos = pos
+            pos += 4
+            if entries > (size - pos) // 15:
+                raise ValueError("Invalid native 0x0002 pointer-run count.")
+            first = len(self.records)
+            for entry in range(entries):
+                if pos + 5 > size:
+                    raise ValueError("Truncated native 0x0002 pointer header.")
+                marker, width, length = struct.unpack_from("<BHH", data, pos)
+                end = pos + 5 + width
+                if marker != 1 or length == 0 or width != 4 * length or end + 6 > size:
+                    raise ValueError("Invalid native 0x0002 pointer vector.")
+                if data[end:end + 6] != bytes(6):
+                    # The same old relocation can straddle the last two
+                    # padding bytes and the NEXT group's depth. Accept for
+                    # inspection only if every shifted word is corroborated
+                    # by an actual block in the session envelope.
+                    if not (self.damaged_header and group + 1 < count
+                            and entry + 1 == entries and data[end:end + 4] == bytes(4)
+                            and data[end + 4:end + 6] == data[6:8]):
+                        raise ValueError("Invalid native 0x0002 pointer padding.")
+                    self.collisions.append(end + 4)
+                self.records.append((pos, length))
+                self.targets.extend(range(pos + 5, end, 4))
+                if length == 1:
+                    # Compatibility view for the old scalar-only helpers.
+                    self.single.append((pos - 3, pos + 5))
+                pos = end + 6
+            self.groups.append((start, count_pos, first, entries))
+        if pos != size:
+            raise ValueError("Trailing bytes in native 0x0002 pointer table.")
+
+    def check_editable(self):
+        if self.damaged_header:
+            raise ValueError("Damaged initial 0x0002 path: cannot safely edit this table.")
+
+    def append(self, payload, anchor, new_offset):
+        """Append a scalar record to the exact group containing the anchor."""
+        self.check_editable()
+        matches = [p for p in self.targets if struct.unpack_from("<I", payload, p)[0] == anchor]
+        if len(matches) != 1:
+            raise ValueError("Cannot locate the prototype's unique 0x0002 pointer record.")
+        for _, count_pos, first, count in self.groups:
+            records = self.records[first:first + count]
+            if (matches[0] - 5, 1) not in records:
+                continue
+            if any(length != 1 for _, length in records):
+                break
+            pos = records[-1][0] + 15
+            record = struct.pack("<BHHI6x", 1, 4, 1, new_offset)
+            payload[pos:pos] = record
+            struct.pack_into("<I", payload, count_pos, count + 1)
+            return
+        raise ValueError("Unsupported 0x0002 pointer vector for insertion.")
+
+    def relocate(self, payload, mapping):
+        """Relocate only actual fields; a count is never a block address."""
+        changed = 0
+        for positions in (self.parents, self.targets):
+            for pos in positions:
+                value, = struct.unpack_from("<I", payload, pos)
+                dest = mapping.get(value)
+                if dest is not None and dest != value:
+                    self.check_editable()
+                    struct.pack_into("<I", payload, pos, dest)
+                    changed += 1
+        return changed
+
+    def _deletion_plan(self, data, removed_types, roots):
+        """Validate track mirrors using path boundaries, not byte signatures."""
+        if not any(t in (0x251a, 0x261c) for t in removed_types.values()):
+            return set(), set(), {}
+        if len(roots[0x2519]) != 1 or len(roots[0x2624]) != 1:
+            raise ValueError("Unsupported 0x0002 track-deletion root layout.")
+        display = roots[0x2519][0].original_offset
+        mixer = roots[0x2624][0].original_offset
+        primary = {}
+        mirror = {}
+        vector = None
+        counters = []
+        compact_display = roots[0x2519][0].block_type == 7
+        for start, count_at, first, count in self.groups:
+            kind, _, flag, ordinal = struct.unpack_from("<HIBI", data, start + 4)
+            if kind not in (0x2519, 0x2624):
+                continue
+            path = [struct.unpack_from("<HIBI", data, pos)
+                    for pos in range(start + 15, count_at, 11)]
+            records = self.records[first:first + count]
+            if not path:
+                if (flag != 1 or ordinal or kind in primary
+                        or any(width != 1 for _, width in records)):
+                    raise ValueError("Unsupported 0x0002 track index.")
+                primary[kind] = [struct.unpack_from("<I", data, p + 5)[0] for p, _ in records]
+                continue
+            if kind == 0x2519 and path[0][0] in (0x251b, 0x2716):
+                if flag != 1 or path[0][1] != display:
+                    raise ValueError("Unsupported 0x0002 track-count mirror.")
+                if compact_display:
+                    settings = [b for b in roots[0x2519][0].items
+                                if isinstance(b, PTBlock) and b.content_type == 0x2716]
+                    if (path != [(0x2716, display, 0, 0)] or len(settings) != 1
+                            or count != 1 or records[0][1] != 1
+                            or struct.unpack_from("<I", data, records[0][0] + 5)[0]
+                            != settings[0].original_offset):
+                        raise ValueError("Unsupported compact 0x0002 track-count mirror.")
+                counters.append((start + 11, ordinal, path[0][0]))
+                continue
+            if count != 1:
+                raise ValueError("Unsupported 0x0002 track vector count.")
+            pos, length = records[0]
+            if not flag and not ordinal and kind == 0x2519:
+                if vector is not None or path != [(0x251a, display, 0, 0)]:
+                    raise ValueError("Unsupported 0x251a pointer-list layout.")
+                vector = pos
+                continue
+            if flag != 1 or not ordinal or length != 1 or (kind, ordinal) in mirror:
+                raise ValueError("Unsupported 0x0002 track-deletion ordinal.")
+            if kind == 0x2519:
+                if path != [(0x251a, display, 0, 0)]:
+                    raise ValueError("Unsupported 0x251a display path.")
+            elif (len(path) != 3 or path[0] != (0x261c, mixer, 0, 0)
+                  or path[1] != (0x261b, path[1][1], 0, 0)
+                  or path[2] != (0x2627, path[2][1], 0, 0)):
+                raise ValueError("Unsupported 0x261c mixer path.")
+            target, = struct.unpack_from("<I", data, pos + 5)
+            mirror[kind, ordinal] = start, path, target
+        if vector is None or set(primary) != {0x2519, 0x2624}:
+            raise ValueError("Missing native 0x0002 track mirrors.")
+        width, total = struct.unpack_from("<HH", data, vector + 1)
+        if (not total or width != total * 4 or len(mirror) != total * 2
+                or len(primary[0x2519]) != total + 1 or len(primary[0x2624]) != total + 1
+                or primary[0x2519][0] != display or primary[0x2624][0] != mixer):
+            raise ValueError("Inconsistent 0x0002 track-deletion group counts.")
+        # The older /7 catalog has a single 0x2716 and no 0x251b family.
+        expected = [0x2716] if compact_display else [0x251b] * 6 + [0x2716]
+        if (sorted(kind for _, _, kind in counters) != expected
+                or any(n != total for _, n, _ in counters)):
+            raise ValueError("Unsupported 0x0002 track-count mirrors.")
+        # A pointer can address a real, surviving block on the wrong track.
+        # Validate each retained pair against the new display/mixer order
+        # while the original offsets are still available on the blocks.
+        def direct(parent, code):
+            return [x for x in parent.items if isinstance(x, PTBlock) and x.content_type == code]
+
+        displays = direct(roots[0x2519][0], 0x251a)
+        slots = direct(roots[0x2624][0], 0x261c)
+        if len(displays) != 2 * len(slots):
+            raise ValueError("Inconsistent retained display and mixer counts.")
+        retained = []
+        for i, slot_block in enumerate(slots):
+            owners = direct(slot_block, 0x261b)
+            chains = direct(owners[0], 0x2627) if len(owners) == 1 else []
+            if len(chains) != 1:
+                raise ValueError("Unsupported retained mixer insert path.")
+            retained.append((displays[i].original_offset, displays[i + len(slots)].original_offset,
+                             slot_block.original_offset, owners[0].original_offset,
+                             chains[0].original_offset))
+        omit = set()
+        vector_removals = set()
+        patches = {}
+        indexed = set()
+        compact = 0
+        for ordinal in range(1, total + 1):
+            if (0x2519, ordinal) not in mirror or (0x2624, ordinal) not in mirror:
+                raise ValueError("Non-native 0x0002 track-deletion group ordinals.")
+            item = vector + 5 + (ordinal - 1) * 4
+            first_display, = struct.unpack_from("<I", data, item)
+            ds, _, second_display = mirror[0x2519, ordinal]
+            ms, path, insert = mirror[0x2624, ordinal]
+            slot = primary[0x2624][ordinal]
+            if primary[0x2519][ordinal] != second_display or path[1][1] != slot:
+                raise ValueError("Inconsistent 0x0002 track-deletion targets.")
+            references = ((first_display, 0x251a), (second_display, 0x251a),
+                          (slot, 0x261c), (path[2][1], 0x261b), (insert, 0x2627))
+            targets = tuple(target for target, _ in references)
+            if len(set(targets)) != 5 or indexed.intersection(targets):
+                raise ValueError("Duplicate 0x0002 track-deletion targets.")
+            indexed.update(targets)
+            if any(target in removed_types for target, _ in references):
+                if not all(removed_types.get(target) == kind for target, kind in references):
+                    raise ValueError("Inconsistent 0x0002 deleted-track mirrors.")
+                omit.update((ds, ms))
+                vector_removals.add(item)
+            else:
+                if compact >= len(retained) or targets != retained[compact]:
+                    raise ValueError("Inconsistent retained 0x0002 track targets.")
+                compact += 1
+                patches[ds + 11] = patches[ms + 11] = compact
+        if not compact or compact == total or compact != len(retained):
+            raise ValueError("Invalid native 0x0002 track-deletion count.")
+        for pos, _, _ in counters:
+            patches[pos] = compact
+        return omit, vector_removals, patches
+
+    def rebuild(self, data, mapping, removed, removed_types, roots):
+        """Filter original references, then emit the surviving groups."""
+        self.check_editable()
+        omit, vector_removals, patches = self._deletion_plan(data, removed_types, roots)
+        out = bytearray(struct.pack("<I", len(self.groups) - len(omit)))
+        for start, count_at, first, count in self.groups:
+            if start in omit:
+                continue
+            key = data[start:count_at]
+            for pos in range(start + 4, count_at, 11):
+                parent, = struct.unpack_from("<I", data, pos + 2)
+                if parent in removed:
+                    raise ValueError("Deleted parent is still referenced by a native 0x0002 path.")
+                if parent in mapping:
+                    struct.pack_into("<I", key, pos + 2 - start, mapping[parent])
+                if pos + 7 in patches:
+                    struct.pack_into("<I", key, pos + 7 - start, patches[pos + 7])
+            out.extend(key)
+            counter = len(out)
+            out.extend(bytes(4))
+            kept = 0
+            for pos, length in self.records[first:first + count]:
+                values = []
+                for field in range(pos + 5, pos + 5 + length * 4, 4):
+                    target, = struct.unpack_from("<I", data, field)
+                    if target in removed:
+                        if length > 1 and field not in vector_removals:
+                            raise ValueError("Unsupported deletion inside a 0x0002 pointer vector.")
+                        continue
+                    values.append(mapping.get(target, target))
+                if values:
+                    kept += 1
+                    out.extend(struct.pack("<BHH", 1, len(values)*4, len(values)))
+                    out.extend(struct.pack("<%dI" % len(values), *values))
+                    out.extend(bytes(6))
+            struct.pack_into("<I", out, counter, kept)
+        return out
+
+class _Mixer:
+    """Validated direct paths into the current mixer. No cached file offsets."""
+
+    # Reported as a "keep default" code. Its exact meaning is unconfirmed;
+    # avoid turning these bytes into a plausible numeric setting or vice versa.
+    _UNRESOLVED_PARAMETER = int.from_bytes(b"\x65\x5c\xdf\xd2", "little", signed=True)
+
+    def __init__(self, session):
+        self.session = session
+        if getattr(session, "is_bigendian", False):
+            raise ValueError("Mixer inspection requires a little-endian session.")
+
+    @staticmethod
+    def _child(parent, kind):
+        matches = [x for x in parent.items if isinstance(x, PTBlock) and x.content_type == kind]
+        if len(matches) != 1:
+            raise ValueError(f"Expected one direct mixer block 0x{kind:04x}.")
+        return matches[0]
+
+    @staticmethod
+    def _flat(block):
+        if len(block.items) != 1 or not isinstance(block.items[0], (bytes, bytearray)):
+            raise ValueError(f"Invalid flat mixer payload 0x{block.content_type:04x}.")
+        return block.items[0]
+
+    @staticmethod
+    def _label(raw, pos=0):
+        if pos + 4 > len(raw):
+            raise ValueError("Missing mixer name length.")
+        size, = struct.unpack_from("<I", raw, pos)
+        pos += 4
+        if pos + size > len(raw):
+            raise ValueError("Truncated mixer name.")
+        return raw[pos:pos + size].decode("utf-8").rstrip("\x00"), raw[pos + size:]
+
+    def _catalog(self, kind, offset=0):
+        roots = self.session._root_blocks(kind)
+        if not roots:
+            return []
+        entries = roots[0].items
+        if (len(roots) != 1 or not entries or not isinstance(entries[0], (bytes, bytearray))
+                or len(entries[0]) != offset + 4
+                or struct.unpack_from("<I", entries[0], offset)[0] != len(entries) - 1
+                or any(not isinstance(x, PTBlock) for x in entries[1:])):
+            raise ValueError(f"Invalid mixer catalog 0x{kind:04x}.")
+        return entries[1:]
+
+    def _tracks(self, track_name):
+        if track_name is not None:
+            if not isinstance(track_name, str):
+                raise TypeError("Mixer track name must be a string.")
+            if not track_name or "\0" in track_name:
+                raise ValueError("Invalid mixer track name.")
+        slots = self._catalog(0x2624)
+        names = {}
+        for meta in self._catalog(0x2107, 9) if slots else ():
+            if meta.content_type != 0x210b or meta.block_type != 1:
+                raise ValueError("Invalid mixer track metadata.")
+            name, tail = self._label(self._flat(meta), 4)
+            key = bytes(tail[8:16])
+            if (len(tail) != 32 or tail[4:8] != b"\x2a\0\0\0" or not name
+                    or "\0" in name or key in names or key == bytes(8)):
+                raise ValueError("Invalid or duplicate mixer track identity.")
+            names[key] = name
+        seen = set()
+        result = []
+        for ordinal, slot in enumerate(slots):
+            if slot.content_type not in (0x261c, 0x261d, 0x261e, 0x2621):
+                if slot.get_all_blocks(0x2627) or slot.get_all_blocks(0x260d):
+                    raise ValueError("Unsupported mixer track profile.")
+                continue
+            owner = slot if slot.content_type == 0x2621 else self._child(slot, 0x261b)
+            identity = self._child(self._child(owner, 0x102d), 0x2619)
+            if not identity.items or not isinstance(identity.items[-1], (bytes, bytearray)):
+                raise ValueError("Missing mixer track identity.")
+            tail = identity.items[-1]
+            key = bytes(tail[8:16])
+            # The legacy name at the start of 2619 can be stale after a
+            # rename. Match its identity to the current 210b catalog instead.
+            if (len(tail) != 18 or tail[4:8] != b"\x2a\0\0\0" or key in seen
+                    or key not in names):
+                raise ValueError("Unresolved or ambiguous mixer track identity.")
+            seen.add(key)
+            if track_name is None or names[key] == track_name:
+                result.append((ordinal, names[key], owner))
+        if track_name is not None and len(result) != 1:
+            raise ValueError("Unknown or ambiguous mixer track name.")
+        return result
+
+    def _plugin(self, entry, catalog):
+        insert = self._child(entry, 0x2615)
+        if (entry.items[0] is not insert or insert.block_type != 1 or len(insert.items) != 3
+                or not isinstance(insert.items[0], PTBlock)
+                or (insert.items[0].content_type, insert.items[0].block_type) != (0x2626, 1)
+                or insert.items[0].items or not isinstance(insert.items[1], (bytes, bytearray))
+                or len(insert.items[1]) != 2):
+            raise ValueError("Invalid mixer insert catalog link.")
+        index, = struct.unpack("<H", insert.items[1])
+        if (index >= len(catalog) or catalog[index].content_type != 0x1017
+                or catalog[index].block_type != 9):
+            raise ValueError("Unknown plug-in catalog reference.")
+        raw = self._flat(catalog[index])
+        name, descriptor = self._label(raw, 1)
+        vendor_id, suffix = self._label(descriptor, 19)
+        if not name or "\0" in name or raw[0] not in (3, 8) or len(suffix) != 12:
+            raise ValueError("Unsupported plug-in catalog descriptor.")
+        codes = b"".join(descriptor[i:i+4][::-1] for i in (0, 4, 8))
+        plugin = self._child(insert, 0x2613)
+        state_block = self._child(plugin, 0x1038)
+        if (insert.items[2] is not plugin or plugin.block_type != 10 or len(plugin.items) < 2
+                or not isinstance(plugin.items[0], (bytes, bytearray)) or len(plugin.items[0]) != 2
+                or plugin.items[1] is not state_block):
+            raise ValueError("Invalid mixer plug-in state path.")
+        state = self._flat(state_block)
+        if state_block.block_type != 2 or len(state) < 8:
+            raise ValueError("Truncated plug-in state.")
+        count, = struct.unpack_from("<I", state)
+        split = entry.content_type == 0x2618
+        if ((split and count != 10) or (not split and count not in (0, 1))
+                or (not count and state != bytes(8))):
+            raise ValueError("Inconsistent plug-in state and catalog identity.")
+        pos = 4
+        for _ in range(count):
+            if pos + 24 > len(state):
+                raise ValueError("Truncated plug-in state chunk.")
+            length, = struct.unpack_from("<I", state, pos)
+            if (length < 20 or pos + 4 + length > len(state) - 4
+                    or state[pos + 12:pos + 20] != codes[:8]
+                    or state[pos + 12:pos + 24] != state[16:28]):
+                raise ValueError("Inconsistent plug-in state and catalog identity.")
+            pos += length + 4
+        # The final four bytes are opaque except for the named controls
+        # layout, whose terminator is checked in controls().
+        if pos + 4 != len(state):
+            raise ValueError("Invalid plug-in state size.")
+        return ({"plugin_name": name, "plugin_id": vendor_id, "catalog_index": index,
+                 "catalog_code": codes.hex(), "state_count": count,
+                 "state_code": bytes(state[16:28]).hex() if count else None},
+                state_block)
+
+    def inserts(self, track_name=None, only_slot=None):
+        catalog = None
+        for ordinal, name, owner in self._tracks(track_name):
+            chain = self._child(owner, 0x2627)
+            if (chain.block_type != 1 or len(chain.items) != 12 or chain.items[0] != b"\x0b\0"):
+                raise ValueError("Invalid mixer insert slot count.")
+            for slot, entry in enumerate(chain.items[1:]):
+                if only_slot is not None and slot != only_slot:
+                    continue
+                if (not isinstance(entry, PTBlock)
+                        or entry.block_type != (3 if entry.content_type == 0x2618 else 1)):
+                    raise ValueError("Invalid insert slot.")
+                if entry.content_type == 0x2625:
+                    if len(entry.items) != 1 or self._child(entry, 0x2626).items:
+                        raise ValueError("Invalid empty insert slot.")
+                    continue
+                multi_channels = None
+                if entry.content_type == 0x2617:
+                    if len(entry.items) != 2 or entry.items[-1] not in (b"\2", b"\6", b"\x08", b"\x0a"):
+                        raise ValueError("Unsupported multi-mono insert.")
+                    multi_channels = entry.items[-1][0]
+                    entry = self._child(entry, 0x2616)
+                if entry.content_type == 0x2618:
+                    # Independently stored per-channel states. Two groups
+                    # of eight and two; each table has its own selector.
+                    multi_channels = 10
+                    if len(entry.items) != 22 or entry.items[-1] != b"\0":
+                        raise ValueError("Unsupported split multi-mono insert.")
+                    for i in range(multi_channels):
+                        prefix = b"\x08" if i == 0 else b"\x02" if i == 8 else b""
+                        selector, table = entry.items[2*i + 1:2*i + 3]
+                        if (selector not in (prefix + b"\0", prefix + b"\1")
+                                or not isinstance(table, PTBlock) or table.content_type != 0x2614
+                                or table.block_type != 1 or table.items != [bytes(4)]):
+                            raise ValueError("Unsupported split multi-mono parameter tables.")
+                    container = None
+                elif entry.content_type == 0x2616:
+                    container = self._child(entry, 0x2614)
+                    if (entry.block_type != 1 or len(entry.items) != 3
+                            or entry.items[1] not in (b"\0", b"\1") or entry.items[2] is not container):
+                        raise ValueError("Invalid plug-in parameter selector.")
+                else:
+                    raise ValueError("Unsupported insert slot.")
+                if catalog is None:
+                    catalog = self._catalog(0x1018)
+                info, state = self._plugin(entry, catalog)
+                yield ({"track": name, "track_index": ordinal, "slot": slot,
+                        "multi_mono": multi_channels is not None,
+                        "multi_mono_channels": multi_channels, **info}, container, state)
+
+    @staticmethod
+    def _curve(raw, width):
+        """Shared framing for 260a (Int16) and 260b (Int32), no interpolation."""
+        if (len(raw) < 28 + width or raw[:4] != b"\x01\x46\x01\0"
+                or struct.unpack_from("<I", raw, 4)[0] != len(raw) - 10
+                or raw[-2:] != bytes(2)):
+            raise ValueError("Invalid mixer automation envelope.")
+        clock, count, size, segments, origin = struct.unpack_from("<HIHHQ", raw, 8)
+        if (size != width or count != segments + 1
+                or len(raw) != 28 + width + segments * (4 + width)
+                or (clock, origin) not in ((0, 0), (1, _MUSICAL_ZERO_TICKS))):
+            raise ValueError("Unsupported mixer automation clock, width or count.")
+        nodes = []
+        for i in range(count):
+            j = 26 + i * (4 + width)
+            time = struct.unpack_from("<I", raw, j - 4)[0] if i else 0
+            if nodes and time <= nodes[-1][0]:
+                raise ValueError("Mixer automation timestamps must strictly increase.")
+            nodes.append((time, int.from_bytes(raw[j:j + width], "little", signed=True)))
+        return "ticks" if clock else "samples", nodes
+
+    def _parameter(self, param):
+        if (not isinstance(param, PTBlock) or param.content_type != 0x260f
+                or param.block_type != 2 or len(param.items) != 3 or param.items[0] != b"\x01"
+                or not isinstance(param.items[2], (bytes, bytearray))):
+            raise ValueError("Invalid plug-in parameter structure.")
+        name, fields = self._label(param.items[2])
+        parameter_id, end = self._label(fields, 12)
+        index, bypass, continuous, enabled, steps, reserved = struct.unpack_from("<IBBBIB", fields)
+        if (end or not name or bypass > 1 or continuous > 1 or enabled > 1 or reserved
+                or (continuous and steps) or (not continuous and not 2 <= steps <= 1 << 31)):
+            raise ValueError("Unsupported plug-in parameter descriptor.")
+        lane = self._child(param, 0x260b)
+        if lane.block_type != 1:
+            raise ValueError("Invalid plug-in parameter lane.")
+        unit, data = self._curve(self._flat(lane), 4)
+        nodes = []
+        for time, value in data:
+            # Preserve raw signed codes. The scale is normalized, not dB/Hz.
+            if value == self._UNRESOLVED_PARAMETER:
+                decoded = None
+            elif continuous:
+                if not -(1 << 30) <= value < (1 << 30):
+                    raise ValueError("Unverified continuous plug-in automation value.")
+                decoded = 0.5 + value / (1 << 31)
+            elif not 0 <= value < steps:
+                raise ValueError("Invalid discrete plug-in automation value.")
+            else:
+                decoded = value
+            nodes.append({"position": time, "raw": value, "value": decoded})
+        return ({"parameter_name": name, "parameter_id": parameter_id,
+                 "parameter_index": index, "timebase": unit, "enabled": bool(enabled),
+                 "bypass": bool(bypass),
+                 "kind": "normalized" if continuous else "discrete", "steps": steps,
+                 "nodes": nodes}, lane)
+
+    def controls(self, track_name, slot):
+        """One named, single-chunk AAX controls table; no opaque-state scanning."""
+        if track_name is None:
+            raise TypeError("A mixer track is required.")
+        self._index(slot, "insert slot", 10)
+        found = [(row, block) for row, _, block in self.inserts(track_name, slot)]
+        if len(found) != 1:
+            raise ValueError("Expected one occupied plug-in slot.")
+        row, block = found[0]
+        raw = self._flat(block)
+        # The outer record length is LE (_plugin). The inner chunk length
+        # is BE and excludes the trailing four zeros. Multiple chunks can
+        # have the same initial tag but a different total length.
+        if (row["state_count"] != 1 or block.block_type != 2 or len(raw) < 80
+                or raw[28:64] != b"elckComplete Controls State".ljust(36, b"\x00")
+                or raw[12:16] != b"\xff" * 4 or raw[64:68] != b"\x01" * 4
+                or struct.unpack_from(">I", raw, 8)[0] != len(raw) - 12):
+            raise NotImplementedError("Expected one self-describing plug-in controls chunk.")
+        end = len(raw) - 4
+        if raw[end:] != bytes(4):
+            raise ValueError("Invalid plug-in controls terminator.")
+        values = {}
+        pos = 68
+        while pos < end:
+            stop = raw.find(b"\x00", pos, end)
+            if stop < pos + 3 or raw[pos:pos + 2] not in (b"d_", b"l_"):
+                raise ValueError("Invalid plug-in control identifier.")
+            identifier = raw[pos:stop].decode("ascii")
+            if not identifier.isprintable() or identifier in values:
+                raise ValueError("Invalid or duplicate plug-in control identifier.")
+            pos = (stop + 4) & ~3
+            width = 8 if identifier.startswith("d_") else 4
+            if pos + width > end or any(raw[stop:pos]):
+                raise ValueError("Invalid plug-in control padding or width.")
+            value, = struct.unpack_from(">d" if width == 8 else ">i", raw, pos)
+            if not math.isfinite(value):
+                raise ValueError("Non-finite plug-in control value.")
+            values[identifier] = value
+            pos += width
+        return row, block, values
+
+    def copy_controls(self, source_track, source_slot, target_track, target_slot):
+        source, src, controls = self.controls(source_track, source_slot)
+        target, dst, current = self.controls(target_track, target_slot)
+        if source["multi_mono"] or target["multi_mono"]:
+            raise NotImplementedError("Copying multi-mono plug-in state is not verified.")
+        if (not source["plugin_id"] or source["catalog_index"] != target["catalog_index"]
+                or src.items[0][:68] != dst.items[0][:68] or list(controls) != list(current)):
+            raise ValueError("Incompatible plug-in identities, channels or control tables.")
+        # After matching framing and every padded key in order, differences
+        # in this chunk are confined to the typed values. Keep the target
+        # block, including its file offset and all external links.
+        if src.items[0] != dst.items[0]:
+            dst.items[0] = bytearray(src.items[0])
+        return len(controls)
+
+    def automation(self, track_name, slot):
+        if slot is not None:
+            self._index(slot, "insert slot", 10)
+        for row, container, _ in self.inserts(track_name, slot):
+            if container is None:
+                continue
+            if (container.block_type != 1 or not container.items
+                    or not isinstance(container.items[0], (bytes, bytearray))
+                    or len(container.items[0]) != 4):
+                raise ValueError("Invalid plug-in parameter table.")
+            # A count alone can describe the available parameters without
+            # including any recorded lanes. Never synthesize default curves.
+            params = container.items[1:]
+            if params and struct.unpack("<I", container.items[0])[0] != len(params):
+                raise ValueError("Inconsistent plug-in parameter count.")
+            seen = set()
+            for item in params:
+                info, lane = self._parameter(item)
+                if info["parameter_index"] in seen:
+                    raise ValueError("Duplicate plug-in parameter index.")
+                seen.add(info["parameter_index"])
+                yield {**row, **info}, lane
+
+    @staticmethod
+    def _index(value, label, maximum=0xffffffff):
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise TypeError(f"{label} must be an integer.")
+        if not 0 <= value <= maximum:
+            raise ValueError(f"Invalid {label}.")
+
+    def set_automation_value(self, track_name, slot, parameter_index, position, value):
+        if track_name is None or slot is None:
+            raise TypeError("A mixer track and an insert slot are required.")
+        self._index(parameter_index, "parameter index")
+        self._index(position, "parameter position")
+        matches = [(row, lane) for row, lane in self.automation(track_name, slot)
+                   if row["parameter_index"] == parameter_index]
+        if len(matches) != 1:
+            raise ValueError("Expected one stored plug-in automation parameter.")
+        row, lane = matches[0]
+        if (row["multi_mono"] or row["state_count"] != 1 or not row["enabled"]
+                or row["bypass"] or len(row["nodes"]) < 2):
+            raise NotImplementedError("Editing requires a non-multi-mono plug-in with a drawn curve.")
+        index = next((i for i, node in enumerate(row["nodes"]) if node["position"] == position), None)
+        if index is None:
+            raise ValueError("No existing plug-in automation node at this position.")
+        if row["kind"] == "normalized":
+            if isinstance(value, bool) or not isinstance(value, (float, int)):
+                raise TypeError("A normalized plug-in value must be numeric.")
+            if not 0 <= value <= 1:
+                raise ValueError("Normalized plug-in values must be in [0, 1].")
+            code = min((1 << 30) - 1, round((value - 0.5) * (1 << 31)))
+        else:
+            self._index(value, "discrete plug-in value", row["steps"] - 1)
+            code = value
+        if code == self._UNRESOLVED_PARAMETER or row["nodes"][index]["value"] is None:
+            raise NotImplementedError("Cannot overwrite or generate an unresolved plug-in code.")
+        if row["nodes"][index]["raw"] != code:
+            raw = bytearray(lane.items[0])
+            struct.pack_into("<i", raw, 26 + index * 8, code)
+            lane.items[0] = raw
+        return code
+
+    @staticmethod
+    def _send_groups(owner):
+        groups = [b for b in owner.items if isinstance(b, PTBlock) and b.content_type == 0x260d]
+        if (owner.block_type == 11 and len(owner.items) >= 5 and groups
+                and groups[0].block_type == 5 and owner.items[3] is groups[0]):
+            # Earlier mixers store a sparse list: UInt16 count followed by
+            # one UInt16 slot before each actual send. Never renumber gaps.
+            metadata = owner.items[4]
+            if not isinstance(metadata, (bytes, bytearray)) or len(metadata) < 2:
+                raise ValueError("Missing sparse mixer send count.")
+            count, = struct.unpack_from("<H", metadata)
+            if count != len(groups) - 1 or count > 10:
+                raise ValueError("Invalid sparse mixer send count.")
+            if not count:
+                return []
+            selected = [None]*10
+            for i, group in enumerate(groups[1:]):
+                pos = 4 + 2*i
+                if pos + 1 >= len(owner.items):
+                    raise ValueError("Truncated sparse mixer send table.")
+                tag = owner.items[pos]
+                if (not isinstance(tag, (bytes, bytearray)) or len(tag) != (4 if i == 0 else 2)
+                        or owner.items[pos + 1] is not group or group.block_type != 5):
+                    raise ValueError("Invalid sparse mixer send ordinal.")
+                slot, = struct.unpack_from("<H", tag, len(tag) - 2)
+                if slot >= 10 or selected[slot] is not None:
+                    raise ValueError("Invalid or duplicate sparse mixer send ordinal.")
+                selected[slot] = group
+            return selected
+        if len(groups) == 1:
+            # A legacy output alone is never send A. Do not reinterpret a
+            # truncated modern group run as a complete output-only profile.
+            if len(owner.items) > 4 and owner.items[4] == struct.pack("<I", 10):
+                raise ValueError("Truncated mixer send table.")
+            return []
+        if (len(groups) != 11 or len(owner.items) < 24 or owner.items[3] is not groups[0]
+                or owner.items[4] != struct.pack("<I", 10)
+                or any(g.block_type != 6 for g in groups)):
+            raise ValueError("Invalid main output and send table.")
+        for i, group in enumerate(groups[1:]):
+            if (owner.items[5 + 2*i] is not group or
+                    (i and owner.items[4 + 2*i] != struct.pack("<H", i))):
+                raise ValueError("Inconsistent mixer send ordinal.")
+        return groups[1:]
+
+    def _send(self, group):
+        if group is None:
+            return None
+        items = group.items
+        if len(items) == 6:
+            if (group.block_type != 6 or items[1] != bytes(5) or items[4] != bytes(9)
+                    or not isinstance(items[0], PTBlock)
+                    or (items[0].content_type, items[0].block_type) != (0x1029, 14)
+                    or len(self._flat(items[0])) != 279
+                    or not isinstance(items[5], PTBlock)
+                    or (items[5].content_type, items[5].block_type) != (0x485a, 2)
+                    or len(self._flat(items[5])) != 5
+                    or any(not isinstance(b, PTBlock) or (b.content_type, b.block_type) != (0x260c, 2)
+                           or self._flat(b) != bytes(14) for b in items[2:4])):
+                raise ValueError("Invalid empty mixer send.")
+            return None
+        expected = {0: (0x1029, 14), 2: (0x260e, 9), 4: (0x260a, 1), 6: (0x260a, 1),
+                    8: (0x260c, 2), 9: (0x260c, 2), 11: (0x485a, 2)}
+        if group.block_type == 5:
+            expected = {0: (0x1029, 13), 2: (0x260e, 8), 4: (0x260a, 1), 6: (0x260a, 1),
+                        8: (0x260c, 2), 9: (0x260c, 2), 11: (0x260a, 1)}
+            if len(items) != 13 or items[7] != b"\0" or items[10] != b"\1" or items[12] != bytes(8):
+                raise ValueError("Invalid sparse mixer send layout.")
+        elif len(items) == 15:
+            # The surround state adds LFE and one extra lane after the
+            # panners. Neither is the level or mute of this send.
+            expected = {0: (0x1029, 14), 2: (0x260e, 9), 4: (0x260a, 1), 6: (0x260a, 1),
+                        8: (0x260a, 1), 9: (0x260c, 2), 10: (0x260c, 2),
+                        12: (0x260a, 1), 14: (0x485a, 2)}
+            if items[7] != b"\1" or items[11] != b"\1" or items[13] != bytes(8):
+                raise ValueError("Invalid surround mixer send flags.")
+        elif len(items) != 12 or items[7] != b"\0" or items[10] != bytes(9):
+            raise ValueError("Unsupported mixer send layout.")
+        if (items[1] != b"\x01\0" or items[3] != b"\1" or items[5] != b"\1"
+                or any(not isinstance(items[i], PTBlock)
+                       or (items[i].content_type, items[i].block_type) != pair
+                       for i, pair in expected.items())):
+            raise ValueError("Unsupported mixer send layout.")
+        state, route = self._flat(items[0]), self._flat(items[2])
+        name, suffix = self._label(route, 36)
+        if not name or "\0" in name or len(suffix) != (18 if group.block_type == 5 else 19):
+            raise ValueError("Invalid mixer send destination.")
+        if len(state) != 279 or state[0] not in (0, 1):
+            raise ValueError("Invalid mixer send snapshot.")
+        level, mute = struct.unpack_from("<ii", state, 1)
+        clock, levels = self._curve(self._flat(items[4]), 2)
+        mute_clock, mutes = self._curve(self._flat(items[6]), 2)
+        if (clock != mute_clock or any(value not in (0, 1) for _, value in mutes)
+                or mute not in (0, 1)):
+            raise ValueError("Inconsistent mixer send lanes.")
+        return {"destination": name, "pre_fader": state[0] == 0, "level_db": level / 10,
+                "muted": bool(mute), "timebase": clock,
+                "level_nodes": [{"position": pos, "db": db / 10} for pos, db in levels],
+                "mute_nodes": [{"position": pos, "muted": bool(m)} for pos, m in mutes]}
+
+    def sends(self, track_name=None, only_slot=None):
+        for ordinal, name, owner in self._tracks(track_name):
+            for i, group in enumerate(self._send_groups(owner)):
+                if only_slot is not None and i != only_slot:
+                    continue
+                info = self._send(group)
+                if info is not None:
+                    yield {"track": name, "track_index": ordinal, "slot": i, **info}, group
+
+    def _bus_catalog(self):
+        """Resolve each bus by its native identity, not its session index."""
+        buses = {}
+        mono = {}
+        for i, item in enumerate(self._catalog(0x2603)):
+            if (item.content_type != 0x2602 or item.block_type not in (10, 12, 14) or len(item.items) != 3
+                    or not isinstance(item.items[0], (bytes, bytearray))
+                    or not isinstance(item.items[-1], (bytes, bytearray))
+                    or not isinstance(item.items[1], PTBlock) or item.items[1].content_type != 0x2601):
+                raise ValueError("Unsupported mixer bus descriptor.")
+            raw, _, suffix = item.items
+            name, fields = self._label(raw, 2)
+            if (raw[0] != 2 or not name or "\0" in name or len(fields) < 40
+                    or len(suffix) < 7 or suffix[:2] not in (b"\xff\0", b"\2\0")):
+                raise ValueError("Invalid mixer bus name or layout.")
+            count, = struct.unpack_from("<I", fields)
+            extra, = struct.unpack_from("<I", suffix, 3)
+            if (not 0 < count <= 128 or extra > 128 - count or len(fields) != 40 + 2*count
+                    or len(suffix) < 7 + 2*extra or fields[-28:-24] != b"\x2a\0\0\0"):
+                raise ValueError("Invalid mixer bus channel list.")
+            channels = (struct.unpack_from("<%dH" % count, fields, 4)
+                        + struct.unpack_from("<%dH" % extra, suffix, 7))
+            key = bytes(raw[-24:-16])
+            if key in buses or key == bytes(8) or len(set(channels)) != len(channels):
+                raise ValueError("Ambiguous mixer bus or channel identity.")
+            buses[key] = (i, name, bytes(raw[-16:]), bytes([raw[1], suffix[2]]),
+                          channels, suffix, item.block_type)
+            if len(channels) == 1:
+                mono.setdefault(channels[0], []).append((name, suffix))
+        return buses, mono
+
+    def _object_channel(self, mono, channel, obj, renderer, legacy):
+        entries = mono.get(channel, ())
+        if len(entries) != 1:
+            raise ValueError("Ambiguous Atmos object subpath.")
+        name, raw = entries[0]
+        if raw[2:9] != b"\0\0\0\0\0\1\0":
+            raise ValueError("Unsupported Atmos object channel.")
+        label, tail = self._label(raw, 9)
+        repeated, tail2 = self._label(tail, 14)
+        category, end = self._label(tail2)
+        if (not label or label != repeated or (not legacy and label != name)
+                or len(end) < (10 if legacy else 12)
+                or tail[:4] != struct.pack("<I", obj)
+                or end[:4] != struct.pack("<I", renderer)
+                or end[4:10] != b"\x0c\0\0\0\0\0"
+                or (not legacy and end[10:12] != b"\1\1")):
+            raise ValueError("Atmos object route and bus metadata disagree.")
+        return category
+
+    def _bed_channel(self, name, raw, renderer, count):
+        # The bus records the renderer's starting channel twice.
+        offset = 19 + 2 * struct.unpack_from("<I", raw, 3)[0]
+        label, tail = self._label(raw, offset)
+        category, fields = self._label(tail)
+        repeated, tail = self._label(fields, 12)
+        group, end = self._label(tail)
+        if (name != label or name != repeated or category != group or len(end) < 12
+                or fields[:4] != struct.pack("<I", renderer) or fields[:4] != end[3:7]
+                or fields[4:6] != b"\x11\x11" or end[7] != raw[2]
+                or end[8:12] != struct.pack("<I", count)):
+            raise ValueError("Atmos bed route and bus metadata disagree.")
+        return category
+
+    def _route(self, block, catalog):
+        if block.content_type != 0x260e or block.block_type not in (7, 8, 9):
+            raise ValueError("Unsupported mixer route.")
+        raw = self._flat(block)
+        name, tail = self._label(raw, 36)
+        buses, mono = catalog
+        key = bytes(raw[12:20])
+        legacy = block.block_type == 8
+        if key not in buses or len(tail) != 10 + block.block_type or raw[8:12] != b"\x2a\0\0\0":
+            raise ValueError("Unresolved mixer route.")
+        index, expected, parent, fmt, channels, suffix, version = buses[key]
+        if version != {7: 10, 8: 12, 9: 14}[block.block_type]:
+            raise ValueError("Inconsistent mixer bus and route versions.")
+        extensions = {(8, 0x14): (6, 0x24), (8, 0x0e): (4, 0x20), (9, 0x0e): (2, 0x1e)}
+        if fmt == b"\x0a\x11" and tail[0] == 10 and (block.block_type, tail[1]) in extensions:
+            # The final list extends the initial eight + two channels.
+            extra, code = extensions[block.block_type, tail[1]]
+            if (len(channels) != 10 or len(suffix) != (28 if legacy else 32) + 2*extra
+                    or suffix[23] != tail[17] or tail[17] != code
+                    or (not legacy and suffix[-4:] != b"\0\0\xfe\xff")
+                    or struct.unpack_from("<I", suffix, 24)[0] != extra):
+                raise ValueError("Invalid extended mixer bus channels.")
+            channels += struct.unpack_from("<%dH" % extra, suffix, 28)
+            if len(set(channels)) != len(channels):
+                raise ValueError("Duplicate extended mixer bus channel.")
+            fmt = bytes(tail[:2])
+        if name != expected or raw[20:36] != parent or tail[:2] != fmt or tail[10] != 0:
+            raise ValueError("Mixer route and bus disagree.")
+        info = {"destination": name, "bus_index": index, "bus_id": key.hex(),
+                "route_index": struct.unpack_from("<H", raw)[0],
+                "format_code": fmt.hex(), "channels": list(channels),
+                "role": "bus", "object_index": None, "renderer_channel": None,
+                "category": None}
+        obj, = struct.unpack_from("<Q", tail, 2)
+        renderer, = struct.unpack_from("<I", tail, 11)
+        if obj == 0xffffffffffffffff and renderer == 0xffffffff:
+            return info
+        if renderer == 0xffffffff or renderer + len(channels) > 128:
+            raise ValueError("Invalid Atmos renderer channel range.")
+        if (obj == 0xffffffffffffffff and fmt == b"\x0e\x11" and len(channels) == 10
+                and tail[15:] == b"\0\x11\x11\0"):
+            info["role"] = "bed"
+            info["category"] = self._bed_channel(name, suffix, renderer, len(channels))
+        elif (legacy and obj == 0xffffffffffffffff and fmt == b"\0\0"
+              and len(channels) == 1 and tail[15:] == b"\0\x11\0"):
+            # A subpath carries its parent's renderer base, NOT the index
+            # of the individual speaker. Check the parent bus explicitly.
+            bed = buses.get(parent[8:])
+            if (not bed or bed[6] != 12 or bed[3] != b"\x0e\x11" or len(bed[4]) != 10
+                    or channels[0] not in bed[4] or bed[5][21:23] != b"\1\0"):
+                raise ValueError("Unresolved Atmos bed subpath.")
+            label, fields = self._label(bed[5], 23)
+            if not label or len(fields) != 14 or fields[4:10] != struct.pack("<IH", renderer, 0x1111):
+                raise ValueError("Invalid Atmos bed subpath renderer.")
+            info.update(role="bed_subpath", parent_bus=bed[1])
+        elif (obj + len(channels) <= 128 and (fmt, len(channels)) in
+              ((b"\0\0", 1), (b"\1\1", 2)) and tail[15:18] == bytes((0, 12, fmt[1]))
+              and (legacy or not tail[18])):
+            categories = {self._object_channel(mono, channel, obj + i, renderer + i, legacy)
+                          for i, channel in enumerate(channels)}
+            if len(categories) != 1:
+                raise ValueError("Inconsistent Atmos object channel categories.")
+            info.update(role="object", object_index=obj, category=categories.pop())
+        else:
+            raise ValueError("Unrecognized mixer renderer assignment.")
+        info["renderer_channel"] = renderer
+        return info
+
+    def _mixer_paths(self, track_name, send_slot):
+        """Select one main or populated send path per matching mixer track."""
+        if send_slot is not None:
+            self._index(send_slot, "send slot", 9)
+        catalog = None
+        for ordinal, name, owner in self._tracks(track_name):
+            sends = self._send_groups(owner)
+            if send_slot is None:
+                group = owner.items[3] if sends else self._child(owner, 0x260d)
+            else:
+                if not sends:
+                    continue
+                group = sends[send_slot]
+                if self._send(group) is None:
+                    continue
+            items = group.items
+            legacy = group.block_type == 5
+            if (group.block_type not in (5, 6) or len(items) < 6
+                    or not isinstance(items[0], PTBlock) or items[0].content_type != 0x1029
+                    or items[0].block_type != (13 if legacy else 14)
+                    or len(self._flat(items[0])) != 279
+                    or not isinstance(items[1], (bytes, bytearray))):
+                raise ValueError("Unsupported modern mixer output profile.")
+            if (legacy and send_slot is None and len(items) == 11 and items[1] == b"\0\0\1"
+                    and not any(isinstance(b, PTBlock) and b.content_type == 0x260e for b in items)
+                    and all(isinstance(x, PTBlock) and x.content_type == 0x260c
+                            and x.items == [bytes(14)] for x in items[6:8])):
+                continue
+            if items[1] not in (b"\1\0", b"\2\0"):
+                raise ValueError("Unknown mixer route count.")
+            count = items[1][0]
+            records = [b for b in items if isinstance(b, PTBlock) and b.content_type == 0x260e]
+            if (len(records) != count or records != items[2:2 + count]
+                    or any(b.block_type not in ((7, 8, 9) if legacy else (9,)) for b in records)):
+                raise ValueError("Invalid mixer route count or order.")
+            if catalog is None:
+                catalog = self._bus_catalog()
+            routes = [self._route(b, catalog) for b in records]
+            if len({r["bus_id"] for r in routes}) != count:
+                raise ValueError("Duplicate mixer route.")
+            yield {"track": name, "track_index": ordinal, "send_slot": send_slot,
+                   "routes": routes}, group
+
+    @staticmethod
+    def _pan_pair(group, send_slot):
+        """Match the direct panner pair, including its surrounding selectors."""
+        items = group.items
+        # (number of routes, direct lanes before the pair, after the pair).
+        profiles = {
+            (False, 10): (1, 1, 0), (False, 12): (1, 1, 1),
+            (False, 13): (1, 3, 0), (False, 15): (1, 3, 1),
+            (False, 18): (2, 3, 2), (True, 12): (1, 2, 0),
+            (True, 15): (1, 3, 1),
+        }
+        key = (send_slot is not None, len(items))
+        legacy = group.block_type == 5
+        if legacy:
+            profiles = {(False, 13): (1, 2, 1), (True, 13): (1, 2, 1),
+                        (False, 14): (1, 3, 1), (False, 16): (1, 3, 2)}
+        if key not in profiles:
+            raise ValueError("Unsupported mixer panner layout.")
+        routes, before, after = profiles[key]
+        if items[1] != struct.pack("<H", routes):
+            raise ValueError("Unexpected mixer panner path count.")
+        index = 2 + routes
+        for i in range(before + after):
+            if i == before:
+                index += 2 + int(before < 3)
+            if (items[index] != b"\1" or not isinstance(items[index + 1], PTBlock)
+                    or items[index + 1].content_type != 0x260a or items[index + 1].block_type != 1):
+                raise ValueError("Unexpected mixer panner lane.")
+            index += 2
+        first = 2 + routes + 2*before
+        if before < 3:
+            if items[first] != bytes(3 - before):
+                raise ValueError("Unexpected mixer panner selectors.")
+            first += 1
+        pair = items[first:first + 2]
+        if (any(not isinstance(v, PTBlock) or (v.content_type, v.block_type) != (0x260c, 2)
+                for v in pair) or items[-1 if legacy else -2] != bytes(9 - after)
+                or (not legacy and (not isinstance(items[-1], PTBlock)
+                    or (items[-1].content_type, items[-1].block_type) != (0x485a, 2)))):
+            raise ValueError("Malformed mixer panner pair.")
+        return pair
+
+    def panners(self, track_name=None, send_slot=None):
+        for path, group in self._mixer_paths(track_name, send_slot):
+            state = self._flat(group.items[0])
+            for bank, panel in enumerate(self._pan_pair(group, send_slot)):
+                if panel.items == [bytes(14)]:
+                    continue
+                compact = (group.block_type == 5 and len(panel.items) == 3
+                           and panel.items[2] == bytes(13))
+                if len(panel.items) != 28 and not compact:
+                    raise ValueError("Unsupported mixer panner bank.")
+                lanes = []
+                for i in range(1 if compact else 14):
+                    flag, lane = panel.items[2*i:2*i+2]
+                    if (flag != b"\1" or not isinstance(lane, PTBlock)
+                            or (lane.content_type, lane.block_type) != (0x260a, 1)):
+                        raise ValueError("Invalid mixer panner selector or lane.")
+                    clock, values = self._curve(self._flat(lane), 2)
+                    mirrors = [struct.unpack_from("<i", state, pos)[0]
+                               for pos in self._pan_mirrors(bank, i)]
+                    lanes.append({"lane": i, "timebase": clock, "snapshots": mirrors,
+                                  "nodes": [{"position": t, "value": v} for t, v in values]})
+                yield {**path, "routes": copy.deepcopy(path["routes"]) if bank else path["routes"],
+                       "bank": bank, "link_flags": bytes(state[69:72]).hex(),
+                       "lanes": lanes}, panel, group.items[0]
+
+    @staticmethod
+    def _pan_mirrors(bank, lane):
+        if lane < 7:
+            return 13 + bank*28 + lane*4, 99 + bank*28 + lane*4
+        if lane == 7:
+            return (79 + bank*4,)
+        if lane == 8:
+            return 155 + bank*48, 159 + bank*48
+        return ()
+
+    def set_spatial_pan(self, track_name, x, y, elevation):
+        if track_name is None:
+            raise TypeError("A mixer track is required.")
+        if x is None and y is None and elevation is None:
+            raise ValueError("Supply x, y or elevation.")
+        for label, value, low in (("x", x, -100), ("y", y, -100), ("elevation", elevation, 0)):
+            if value is not None:
+                if isinstance(value, bool) or not isinstance(value, int):
+                    raise TypeError(f"{label} must be an integer.")
+                if not low <= value <= 100:
+                    raise ValueError(f"{label} must be within {low}..100.")
+        banks = list(self.panners(track_name))
+        if not banks or [item[0]["bank"] for item in banks] != list(range(len(banks))):
+            raise ValueError("No unambiguous primary spatial panner.")
+        row, _, snapshot = banks[0]
+        current = self._flat(snapshot)
+        routes = sorted((path["role"], path["format_code"], len(path["channels"]))
+                        for path in row["routes"])
+        stereo = len(banks) == 2
+        modern = snapshot.block_type == 14
+        if modern:
+            if (not stereo or routes not in ([("bus", "0e11", 10)],
+                                            [("bus", "0e11", 10), ("object", "0101", 2)])
+                    or elevation is not None or (y is not None and y < 0)):
+                raise NotImplementedError("Only linked X/Y on verified modern spatial paths.")
+        elif (len(routes) != 1 or routes[0] not in
+              (("object", "0000", 1), ("bus", "0a14", 16), ("bus", "0a0e", 14))
+              or (stereo and routes[0] != ("bus", "0a14", 16))):
+            raise NotImplementedError("Unsupported spatial panner route profile.")
+        if current[69:72] != (b"\1\1\1" if stereo else bytes(3)):
+            raise ValueError("Unverified spatial channel link flags.")
+        if stereo and x is not None and (not modern or x > 0):
+            raise NotImplementedError("Only mirrored modern stereo X (-100..0) is verified.")
+        new_state = bytearray(current)
+        changes = []
+        baseline = None
+        for info, panel, owner in banks:
+            lanes = info["lanes"]
+            if (owner is not snapshot or len(lanes) != 14
+                    or any(len(l["nodes"]) != 1 or l["timebase"] != "samples" for l in lanes)):
+                raise ValueError("Spatial writing requires complete static sample-based banks.")
+            values = [lane["nodes"][0]["value"] for lane in lanes]
+            if (values[0] != values[1] or not -100 <= values[0] <= 100
+                    or not -100 <= values[2] <= 100 or not 0 <= values[8] <= 100
+                    or any(v != values[i] for i, lane in enumerate(lanes)
+                           for v in lane["snapshots"])):
+                raise ValueError("Inconsistent spatial panner mirrors.")
+            if baseline is not None and (baseline[0] != -values[0] or baseline[0] > 0
+                    or (baseline[2], baseline[8]) != (values[2], values[8])):
+                raise ValueError("Unequal linked spatial values.")
+            baseline = values
+            horizontal = -x if info["bank"] and x is not None else x
+            for i, target in ((0, horizontal), (1, horizontal), (2, y), (8, elevation)):
+                if target is None or values[i] == target:
+                    continue
+                lane = panel.items[2*i + 1]
+                payload = bytearray(self._flat(lane))
+                struct.pack_into("<h", payload, 26, target)
+                for pos in self._pan_mirrors(info["bank"], i):
+                    struct.pack_into("<i", new_state, pos, target)
+                changes.append((lane, payload))
+        if changes:
+            snapshot.items[0] = new_state
+            for lane, payload in changes:
+                lane.items[0] = payload
+        return int(bool(changes))
+
+    def audio_volume_lane(self, track_name):
+        """Resolve the main Audio fader by identity, never by playlist order."""
+        ordinal, _, owner = self._tracks(track_name)[0]
+        slot = self.session._root_blocks(0x2624)[0].items[ordinal + 1]
+        if slot.content_type != 0x261c:
+            raise ValueError("Volume node requires an Audio mixer track.")
+        if self._send_groups(owner):
+            # The main output and the ten sends have the same content type.
+            # Item 3 was checked by _send_groups, including the send ordinals.
+            state = owner.items[3]
+            if (slot.block_type != 6 or owner.block_type != 15
+                    or len(state.items) not in (13, 15)
+                    or state.items[7] != b"\x01" or not isinstance(state.items[8], PTBlock)
+                    or state.items[8].content_type != 0x260a):
+                raise ValueError("Unverified main Volume state beside mixer sends.")
+        else:
+            state = self._child(owner, 0x260d)
+            if (len(slot.get_all_blocks(0x260d)) != 1 or len(state.items) < 8
+                    or state.items[7] != b"\x00"):
+                raise ValueError("Unverified principal Volume state.")
+        items = state.items
+        if (any(not isinstance(items[i], PTBlock) or items[i].content_type != kind
+                for i, kind in ((0, 0x1029), (2, 0x260e), (4, 0x260a), (6, 0x260a)))
+                or items[1] != b"\x01\x00" or items[3] != b"\x01" or items[5] != b"\x01"):
+            raise ValueError("Unverified principal Volume lane in 0x260d.")
+        return items[4]
+
+    def set_send(self, track_name, slot, level_db, pre_fader):
+        if track_name is None:
+            raise TypeError("A mixer track is required.")
+        self._index(slot, "send slot", 9)
+        if level_db is None and pre_fader is None:
+            raise ValueError("Supply level_db or pre_fader for the send.")
+        if pre_fader is not None and not isinstance(pre_fader, bool):
+            raise TypeError("pre_fader must be a boolean.")
+        if level_db is not None:
+            if not isinstance(level_db, (int, float)) or isinstance(level_db, bool):
+                raise TypeError("Send level must be numeric.")
+            if not -144 <= level_db <= 12:
+                raise ValueError("Send level must be in [-144, 12] dB.")
+        matches = list(self.sends(track_name, slot))
+        if len(matches) != 1:
+            raise ValueError("Expected one occupied mixer send slot.")
+        info, group = matches[0]
+        snapshot, lane = group.items[0], group.items[4]
+        state = bytearray(snapshot.items[0])
+        if pre_fader is not None:
+            state[0] = int(not pre_fader)
+        if level_db is not None:
+            if len(info["level_nodes"]) != 1:
+                raise NotImplementedError("A static send level cannot replace an automated lane.")
+            current, = struct.unpack_from("<i", state, 1)
+            if state[1:5] != state[87:91] or current != struct.unpack_from("<h", lane.items[0], 26)[0]:
+                raise ValueError("Send level mirrors disagree.")
+            value = round(level_db * 10)
+            curve = bytearray(lane.items[0])
+            struct.pack_into("<i", state, 1, value)
+            struct.pack_into("<i", state, 87, value)
+            struct.pack_into("<h", curve, 26, value)
+            lane.items[0] = curve
+        snapshot.items[0] = state
+
+
 class ProToolsSession:
     def __init__(self, file_path):
         file_path = os.path.abspath(
@@ -1150,8 +2318,8 @@ class ProToolsSession:
         # longer appear in global_mapping at save() time, so their stale
         # 0x0002 records must be purged explicitly instead of left dangling.
         self._removed_offsets = []
-        # ``delete_tracks()`` also has to remove three non-standard 0x0002
-        # metadata mirrors.  Keep the original content type for the blocks
+        # ``delete_tracks()`` also has to compact grouped 0x0002 path and
+        # vector mirrors. Keep the original content type for the blocks
         # it removes so that save() can identify those mirrors strictly,
         # rather than guessing from a relocated offset value.
         self._removed_block_types = {}
@@ -1225,7 +2393,16 @@ class ProToolsSession:
             if not isinstance(item, (bytes, bytearray)):
                 raise ValueError("Invalid nested block inside root 0x0002 table.")
             pointer_payload.extend(item)
-        for _, pointer_position in self._validate_0002_record_layout(pointer_payload):
+        native = _PointerTable.parse(pointer_payload)
+        self._damaged_pointer_table = native is not None and native.damaged_header
+        if native is not None:
+            if any(struct.unpack_from("<I", pointer_payload, pos)[0] not in parsed_offsets
+                   for pos in native.collisions):
+                raise ValueError("Invalid native 0x0002 initial path.")
+            positions = native.targets
+        else:
+            positions = [pos for _, pos in self._validate_0002_record_layout(pointer_payload)]
+        for pointer_position in positions:
             target = struct.unpack_from(
                 pointer_format, pointer_payload, pointer_position
             )[0]
@@ -1254,12 +2431,104 @@ class ProToolsSession:
                 ProToolsSession._collect_offset_types_recursive(child, out)
 
     def get_tracks(self):
-        """Read main-playlist names, including the verified anonymous mono profile.
+        """Read main-playlist names, including corroborated anonymous channels.
 
         Catalog-derived names are returned without changing playlist headers.
+        A stereo pair keeps two playlist entries with the same track name.
         This read-only resolution does not extend track/timeline writers.
         """
         return [name for _, name, _ in self._validated_main_playlists(allow_anonymous=True)]
+
+    def get_track_inserts(self, track_name=None):
+        """Return occupied insert slots by mixer track. Slot indexes are zero-based.
+
+        The catalog and instance codes can differ in the channel variant.
+        Neither code is a preset name or a decoded proprietary plug-in state.
+        """
+        return [row for row, _, _ in _Mixer(self).inserts(track_name)]
+
+    def get_plugin_state(self, track_name, slot):
+        """Read a named, single-chunk controls table from an occupied insert.
+
+        Return a fresh mapping of stored IDs (including d_/l_) to numbers,
+        not automation values or display units. Opaque and multi-chunk states
+        are deliberately not decoded; insert listing remains available.
+        """
+        return _Mixer(self).controls(track_name, slot)[2]
+
+    def copy_plugin_state(self, source_track, source_slot, target_track, target_slot):
+        """Copy stored controls between compatible inserts in this session.
+
+        Both must have the same catalog entry, instance code and ordered
+        controls. No multi-mono, automation, bypass, routing or slot changes.
+        Return the number of controls in the table. Call save() separately.
+        """
+        return _Mixer(self).copy_controls(source_track, source_slot, target_track, target_slot)
+
+    def get_plugin_automation(self, track_name=None, slot=None):
+        """Return stored plug-in curves, not presets or rendered parameter values.
+
+        Each node has a position in the lane's timebase, a signed raw code and
+        a normalized [0, 1] or discrete value (None for the unresolved byte
+        pattern 65 5c df d2). Insert slots start at zero.
+        """
+        return [row for row, _ in _Mixer(self).automation(track_name, slot)]
+
+    def set_plugin_automation_value(self, track_name, slot, parameter_index, position, value):
+        """Update an existing plug-in breakpoint and return its encoded Int32.
+
+        Position uses the lane's native samples or ticks. Continuous values are
+        normalized to [0, 1], discrete values use the parameter's integer range.
+        No changes to node timing, plug-in state, bypass switches or routing.
+        """
+        return _Mixer(self).set_automation_value(track_name, slot, parameter_index,
+                                                 position, value)
+
+    def get_track_sends(self, track_name=None):
+        """Read occupied sends (0..9), keeping snapshots and automation distinct."""
+        return [row for row, _ in _Mixer(self).sends(track_name)]
+
+    def set_track_send(self, track_name, slot, *, level_db=None, pre_fader=None):
+        """Edit a populated send's static level and/or pre/post switch.
+
+        Send A is slot 0. Level is rounded to a tenth of a dB and requires
+        one constant node and matching state copies. An automated level is
+        never collapsed. No send creation, destination or mute changes.
+        """
+        _Mixer(self).set_send(track_name, slot, level_db, pre_fader)
+
+    def get_mixer_routes(self, track_name=None, *, send_slot=None):
+        """Return main output paths, or one populated send slot (0..9).
+
+        A path contains the mixer track identity and an ordered routes list.
+        Each route includes the bus name, ID, channel IDs and raw format code.
+        Recognized renderer assignments additionally expose their role, the
+        stored object index and/or first renderer channel (zero-based).
+        These are assignments, not a statement that an object is audible.
+        """
+        return [path for path, _ in _Mixer(self)._mixer_paths(track_name, send_slot)]
+
+    def get_mixer_panners(self, track_name=None, *, send_slot=None):
+        """Read populated panner banks and their native Int16 automation.
+
+        The bank number is a storage index, not a guarantee of an active
+        speaker. Lanes 0/1, 2 and 8 carry X positions, Y and elevation in
+        the verified spatial profile. link_flags contains three raw bytes
+        as hex. Values are raw, never clamped.
+        """
+        return [row for row, _, _ in _Mixer(self).panners(track_name, send_slot)]
+
+    def set_spatial_pan(self, track_name, *, x=None, y=None, elevation=None):
+        """Change existing static object or multichannel panner coordinates.
+
+        X and Y are integers in [-100, 100], elevation in [0, 100]. Mono
+        updates both equal X values. Linked stereo supports Y/elevation on
+        legacy extended buses or mirrored X (-100..0) and Y (0..100) on
+        modern 0e11 paths. No independent stereo X, route assignment,
+        object creation or automation replacement. Return 1 if changed,
+        0 if identical; save separately.
+        """
+        return _Mixer(self).set_spatial_pan(track_name, x, y, elevation)
 
     def get_track_outputs(self):
         """Read [(track_name, [output_name])] for verified mono Audio bus outputs.
@@ -1567,11 +2836,16 @@ class ProToolsSession:
                         if len(tables) != 1:
                             raise ValueError("Stereo-to-mono requires an unambiguous pan pointer table.")
                         table = bytes(self._raw_0002_payload(tables[0]))
-                        positions = self._validate_0002_record_layout(table)
+                        native = _PointerTable.parse(table)
+                        if native is not None:
+                            native.check_editable()
+                            positions = native.targets + native.parents
+                        else:
+                            positions = [p for _, p in self._validate_0002_record_layout(table)]
                         if not positions:
                             raise ValueError("Stereo-to-mono requires a nonempty standard pan pointer table.")
                         if any(struct.unpack_from("<I", table, pos)[0] == lane.original_offset
-                               for _, pos in positions):
+                               for pos in positions):
                             raise ValueError("Stereo-to-mono pan lane has unverified pointer references.")
                     # Prepare deletion bookkeeping without touching live metadata.
                     removed_offsets = list(getattr(self, '_removed_offsets', []))
@@ -2042,6 +3316,8 @@ class ProToolsSession:
         unknown = sorted(set(names_to_delete).difference(all_names))
         if unknown:
             raise ValueError(f"Track '{unknown[0]}' not found.")
+        if any(all_names.count(name) != 1 for name in names_to_delete):
+            raise ValueError("Track deletion requires unambiguous track names.")
         if len(names_to_delete) >= len(all_names):
             raise ValueError("At least one Audio track must remain in the session.")
         if any(events for _, _, events in playlists):
@@ -2114,6 +3390,20 @@ class ProToolsSession:
         timeline_blocks = direct_blocks(track_map, 0x1052)
         if timeline_blocks != [playlist for playlist, _, _ in playlists]:
             raise ValueError("Unsupported 0x1054 playlist ordering.")
+        root_1015 = exact_root(0x1015, "0x1015 track descriptor")
+        root_2519 = exact_root(0x2519, "0x2519 track display")
+        short_profile = root_2519.block_type == 7 or root_1015.block_type == 1
+        if short_profile:
+            # No inference from one short record: require a coherent family
+            # of named mono playlists, both display mirrors and slot GUIDs.
+            if (track_map.block_type != 1 or root_1015.block_type != 1
+                    or root_2519.block_type != 7 or direct_blocks(root_2519, 0x251b)
+                    or len(direct_blocks(root_2519, 0x2716)) != 1
+                    or any(b.block_type != 6 for b in direct_blocks(root_1015, 0x1014))
+                    or self.get_midi_tracks()
+                    or self._validated_audio_track_identities(old_count, reading_playlists=True)
+                    != [(name, 1) for name in all_names]):
+                raise ValueError("Unsupported compact track-deletion profile.")
         replace_count(track_map, 0, 0, old_count, new_count, "0x1054")
         removed_playlist_ids = {id(playlists[index][0]) for index in removed_indices}
         track_map.items = [
@@ -2127,9 +3417,8 @@ class ProToolsSession:
         for index in removed_indices:
             collect_removed(playlists[index][0])
 
-        # ``0x1014`` is the only surviving name mirror whose two ordinals are
-        # compacted by native Pro Tools after a deletion.
-        root_1015 = exact_root(0x1015, "0x1015 track descriptor")
+        # The /6 mono descriptor stores only the initial UInt16 channel.
+        ordinal_fields = ((5, "<H"),) if short_profile else ((5, "<I"), (30, "<I"))
         descriptors = direct_blocks(root_1015, 0x1014)
         descriptor_names = []
         for index, descriptor in enumerate(descriptors):
@@ -2137,10 +3426,10 @@ class ProToolsSession:
                 raise ValueError("Invalid 0x1014 track descriptor.")
             payload = bytearray(descriptor.items[0])
             name, name_end = prefixed_name(payload, 0, "0x1014 track")
-            if len(payload) != name_end + 39:
+            if len(payload) != name_end + (30 if short_profile else 39):
                 raise ValueError("Unsupported 0x1014 track descriptor layout.")
-            for ordinal_offset in (name_end + 5, name_end + 30):
-                if struct.unpack_from("<I", payload, ordinal_offset)[0] != index:
+            for position, fmt in ordinal_fields:
+                if struct.unpack_from(fmt, payload, name_end + position)[0] != index:
                     raise ValueError("Inconsistent 0x1014 track ordinal.")
             descriptor_names.append(name)
         if descriptor_names != all_names:
@@ -2151,8 +3440,8 @@ class ProToolsSession:
             descriptor = descriptor_by_name[name]
             payload = bytearray(descriptor.items[0])
             _, name_end = prefixed_name(payload, 0, "0x1014 track")
-            struct.pack_into("<I", payload, name_end + 5, new_index)
-            struct.pack_into("<I", payload, name_end + 30, new_index)
+            for position, fmt in ordinal_fields:
+                struct.pack_into(fmt, payload, name_end + position, new_index)
             descriptor.items[0] = payload
         removed_descriptor_ids = {id(descriptor_by_name[all_names[index]]) for index in removed_indices}
         root_1015.items = [
@@ -2201,20 +3490,23 @@ class ProToolsSession:
         # ``0x2519`` holds the aggregate display order and two complete
         # per-track display mirrors.  The tested deletion profile has every
         # slot shown, so native statuses are compact 1..N values.
-        root_2519 = exact_root(0x2519, "0x2519 track display")
         if not root_2519.items or not isinstance(root_2519.items[0], (bytes, bytearray)):
             raise ValueError("Invalid 0x2519 aggregate payload.")
         aggregate = bytes(root_2519.items[0])
-        if len(aggregate) < 22 or struct.unpack_from("<I", aggregate, 14)[0] != old_count:
+        count_at = 16 if short_profile else 14
+        header_size = count_at + 6
+        if (len(aggregate) < header_size + 2
+                or (short_profile and aggregate[10:16] != b"\1\0\0\0\3\0")
+                or struct.unpack_from("<I", aggregate, count_at)[0] != old_count):
             raise ValueError("Unsupported 0x2519 aggregate layout.")
         aggregate_starts = []
         for name in all_names:
             token = struct.pack("<I", len(name.encode("utf-8"))) + name.encode("utf-8")
             start = aggregate.find(token)
-            if start < 20 or aggregate.find(token, start + 1) >= 0:
+            if start < header_size or aggregate.find(token, start + 1) >= 0:
                 raise ValueError("Unsupported 0x2519 aggregate name layout.")
             aggregate_starts.append(start)
-        if aggregate_starts != sorted(aggregate_starts) or aggregate_starts[0] != 20:
+        if aggregate_starts != sorted(aggregate_starts) or aggregate_starts[0] != header_size:
             raise ValueError("Unsupported 0x2519 aggregate ordering.")
         aggregate_tail = aggregate[-2:]
         aggregate_records = {}
@@ -2225,9 +3517,18 @@ class ProToolsSession:
             marker = record.find(b"\x2a\x00\x00\x00", len(token))
             if marker < 0 or marker + 13 > len(record) or record[marker + 12] != index + 1:
                 raise ValueError("Unsupported 0x2519 aggregate visibility layout.")
+            if short_profile:
+                # Aggregate entries are the prefix of the matching display
+                # record, ending with its ordinal and a four-byte separator.
+                ref = root_2519.items[index + 1].items[0]
+                expected = bytes(ref[2:2 + len(token) + 19])
+                if index + 1 < old_count:
+                    expected += bytes(4)
+                if record != expected or marker != len(token) + 6:
+                    raise ValueError("Inconsistent compact 0x2519 aggregate identity.")
             aggregate_records[name] = (record, marker + 12)
-        aggregate_header = bytearray(aggregate[:20])
-        struct.pack_into("<I", aggregate_header, 14, new_count)
+        aggregate_header = bytearray(aggregate[:header_size])
+        struct.pack_into("<I", aggregate_header, count_at, new_count)
         rebuilt_aggregate = bytearray(aggregate_header)
         for new_index, (_, _, name) in enumerate(kept, start=1):
             record, status_offset = aggregate_records[name]
@@ -2323,8 +3624,11 @@ class ProToolsSession:
             if not state.items or not isinstance(state.items[0], (bytes, bytearray)):
                 raise ValueError("Invalid 0x2589 track-state payload.")
             payload = bytes(state.items[0])
-            if len(payload) != 6 or payload[2:] != b"\x01\x00\x3d\x00":
+            if (len(payload) != 6 or (payload[2:] != b"\x01\x00\x3d\x00"
+                    and not (short_profile and payload[2:] == b"\x01\x00\x61\x00"))):
                 raise ValueError("Unsupported 0x2589 track-state layout.")
+            if short_profile and state.to_bytes()[0][11:] != states[0].to_bytes()[0][11:]:
+                raise ValueError("Non-interchangeable compact 0x2589 track states.")
             state_id = struct.unpack_from("<H", payload, 0)[0]
             if state_id in states_by_id:
                 raise ValueError("Duplicate 0x2589 track-state ID.")
@@ -2372,8 +3676,16 @@ class ProToolsSession:
         # per-slot ordinal mirrors to the compact 0..N-1 domain.  Leaving the
         # old values in place skips the next visible playlist and makes the
         # final slot appear as its raw ``Audio N`` name in Pro Tools.
-        for new_index, (old_index, _, _) in enumerate(kept):
-            slot = slots[old_index]
+        new_indices = {old: new for new, (old, _, _) in enumerate(kept)}
+        for old_index, slot in enumerate(slots):
+            if old_index not in new_indices and not short_profile:
+                continue
+            if short_profile and (
+                len(slot.items) != 4
+                or not isinstance(slot.items[0], PTBlock) or slot.items[0].content_type != 0x261b
+                or not isinstance(slot.items[2], PTBlock) or slot.items[2].content_type != 0x200b
+            ):
+                raise ValueError("Unsupported compact 0x261c track-slot layout.")
             raw_items = [
                 (item_index, bytearray(item))
                 for item_index, item in enumerate(slot.items)
@@ -2387,22 +3699,28 @@ class ProToolsSession:
             extended_records = [
                 (item_index, payload)
                 for item_index, payload in raw_items
-                if len(payload) == 24
+                if len(payload) == (22 if short_profile else 24)
             ]
             if len(compact_records) != 1 or len(extended_records) != 1:
                 raise ValueError("Unsupported 0x261c track-slot ordinal layout.")
             compact_index, compact = compact_records[0]
             extended_index, extended = extended_records[0]
+            if short_profile and (compact_index, extended_index) != (1, 3):
+                raise ValueError("Unsupported compact 0x261c ordinal positions.")
             if (
                 struct.unpack_from("<I", compact, 0)[0] != old_index
                 or bytes(compact[4:6]) != b"\x01\x00"
                 or struct.unpack_from("<H", compact, 6)[0] != old_index
                 or bytes(compact[8:]) != b"\x00\x00\xff\xff"
-                or bytes(extended[:17]) != b"\x00\x00\x00\x00\x02\x00\x00\x00" + b"\x00" * 9
+                or extended[:4] != bytes(4) or extended[5:17] != bytes(12)
+                or (extended[4] != 2 and not (short_profile and extended[4] == 0))
                 or struct.unpack_from("<I", extended, 17)[0] != old_index
-                or bytes(extended[21:]) != b"\x01\x00\x00"
+                or extended[21:] != (b"\x01" if short_profile else b"\x01\x00\x00")
             ):
                 raise ValueError("Unsupported 0x261c track-slot ordinal layout.")
+            if old_index not in new_indices:
+                continue
+            new_index = new_indices[old_index]
             struct.pack_into("<I", compact, 0, new_index)
             struct.pack_into("<H", compact, 6, new_index)
             struct.pack_into("<I", extended, 17, new_index)
@@ -2442,11 +3760,10 @@ class ProToolsSession:
             ):
                 raise ValueError("Invalid 0x202a track-index mirror payload.")
             payload = bytearray(mirror.items[0])
-            list_offset = bytes(payload).find(old_index_list)
+            list_offset = len(payload) - 12 - len(old_index_list)
             if (
                 list_offset < 4
-                or bytes(payload).find(old_index_list, list_offset + 1) >= 0
-                or list_offset + len(old_index_list) + 12 != len(payload)
+                or payload[list_offset:-12] != old_index_list
                 or struct.unpack_from("<I", payload, list_offset - 4)[0] != old_count
                 or bytes(payload[-12:]) != b"\xfe\xff\x10\x80\x01\x00\x00\x00\x00\x00\xff\xff"
             ):
@@ -2470,7 +3787,7 @@ class ProToolsSession:
         """
         return [name for name, _ in self._validated_audio_track_identities(count)]
 
-    def _validated_audio_track_identities(self, count, allow_stereo=False):
+    def _validated_audio_track_identities(self, count, allow_stereo=False, *, reading_playlists=False):
         """Corroborate native Audio identities/widths for named Volume profiles.
 
         The default retains the existing mono/anonymous resolver's contract.
@@ -2515,6 +3832,13 @@ class ProToolsSession:
         prefix = raw(descriptor_root.items[0]) if descriptor_root.items else b""
         if len(prefix) != 4 or struct.unpack_from("<I", prefix)[0] != count or len(descriptors) != count:
             fail("descriptor count")
+        # Earlier descriptors have one set of channel indices, not two.
+        # Only read this family when resolving playlist names; do not extend
+        # the contracts for writing headers, Volume, or output routing.
+        legacy = (reading_playlists and descriptor_root.block_type == 1 and bool(descriptors)
+                  and all(d.block_type == 6 for d in descriptors))
+        if legacy and getattr(self, "is_bigendian", False):
+            fail("legacy descriptor endianness")
         names, widths = [], []
         playlist_index = 0
         for descriptor in descriptors:
@@ -2531,11 +3855,27 @@ class ProToolsSession:
                       and tail[9:13] == bytes(4)
                       and tail[13:17] == b"\x2a\x00\x00\x00"
                       and struct.unpack_from("<II", tail, 32) == (playlist_index, playlist_index + 1))
+            if legacy:
+                mono = (len(tail) == 30 and tail[:5] == b"\0\1\0\0\0"
+                        and struct.unpack_from("<I", tail, 5)[0] == playlist_index
+                        and tail[9:15] == b"\0\0\x2a\0\0\0" and tail[23:] == bytes(7))
+                stereo = (len(tail) == 32 and tail[:5] == b"\1\2\0\0\0"
+                          and struct.unpack_from("<HH", tail, 5) == (playlist_index, playlist_index + 1)
+                          and tail[9:17] == bytes(4) + b"\x2a\0\0\0"
+                          and tail[25:] == b"\1\0\1" + bytes(4))
             if not (mono or stereo):
                 fail("unsupported mono descriptor or ordinal")
             names.append(name)
             widths.append(2 if stereo else 1)
             playlist_index += widths[-1]
+        audio_count = count
+        if legacy:
+            # MIDI slots follow the Audio slots in this profile. Validate
+            # their identity as well, but never make them Audio channels.
+            midi = self.get_midi_tracks()
+            names.extend(midi)
+            widths.extend([1] * len(midi))
+            count += len(midi)
         if len(set(names)) != count:
             fail("duplicate descriptor name")
 
@@ -2558,6 +3898,8 @@ class ProToolsSession:
 
         catalog = root(0x2519)
         mirrors = children(catalog, 0x251a)
+        if legacy and (catalog.block_type != 7 or any(b.block_type != 7 for b in mirrors)):
+            fail("legacy catalog version")
         if (len(mirrors) != 2 * count or len(catalog.items) < 2 * count + 2
                 or catalog.items[1:count + 1] != mirrors[:count]
                 or catalog.items[count + 2:2 * count + 2] != mirrors[count:]):
@@ -2571,23 +3913,32 @@ class ProToolsSession:
                     fail("empty catalog mirror")
                 payload = raw(mirror.items[0])
                 actual, tail = name_and_tail(payload, 2)
-                if (payload[:2] != b"\x00\x00" or actual != name or len(tail) != 42
+                tag = b"\1\0" if index >= audio_count else b"\0\0"
+                if (payload[:2] != tag or actual != name or len(tail) != 42
                         or tail[:6] != bytes([width - 1]) + bytes(5)
                         or tail[6:10] != b"\x2a\x00\x00\x00"
                         or tail[10:18] != identity
                         or struct.unpack_from("<I", tail, 18)[0] != index + 1
                         or tail[28:32] != b"\x2a\x00\x00\x00"
                         or tail[32:40] != identity
-                        or (allow_stereo and tail[40:42] != bytes([width - 1, 0]))):
+                        or ((allow_stereo or legacy) and tail[40:42] != bytes([width - 1, 0]))):
                     fail("unsupported mono mirror, name, identity or order")
 
         slots_root = root(0x2624)
         slots = children(slots_root, 0x261c)
+        if legacy:
+            if len(slots) != audio_count or any(s.block_type != 3 for s in slots):
+                fail("legacy Audio slot layout")
+            other = children(slots_root, 0x2620)
+            if (any(s.block_type != 4 for s in other)
+                    or slots_root.items[1:] != slots + other):
+                fail("legacy Audio/MIDI slot order")
+            slots += other
         prefix = raw(slots_root.items[0]) if slots_root.items else b""
         if len(prefix) != 4 or struct.unpack_from("<I", prefix)[0] != count or len(slots) != count:
             fail("track slot count")
         for index, (identity, slot) in enumerate(zip(identities, slots)):
-            if allow_stereo and 2 in widths:
+            if index < audio_count and (legacy or (allow_stereo and 2 in widths)):
                 ordinals = [raw(item) for item in slot.items
                             if isinstance(item, (bytes, bytearray)) and len(item) == 12
                             and bytes(item[4:6]) == b"\x01\x00"
@@ -2599,7 +3950,8 @@ class ProToolsSession:
             # Reject alternative/duplicate identity records, not just a
             # matching record somewhere in the slot's descendants.
             config = slot
-            for kind in (0x261b, 0x102d, 0x2619):
+            path = (0x261b, 0x102d, 0x2619) if index < audio_count else (0x102d, 0x2619)
+            for kind in path:
                 found = children(config, kind)
                 if len(found) != 1:
                     fail("track slot identity structure")
@@ -2609,7 +3961,7 @@ class ProToolsSession:
             suffix = raw(config.items[-1])
             if len(suffix) != 18 or suffix[4:8] != b"\x2a\x00\x00\x00" or suffix[8:16] != identity:
                 fail("track slot identity or order")
-        return list(zip(names, widths))
+        return list(zip(names[:audio_count], widths[:audio_count]))
 
     def _validated_main_playlist_records(self):
         """Validate main headers/counts without resolving missing names."""
@@ -2668,7 +4020,7 @@ class ProToolsSession:
 
         return result
 
-    def _validated_audio_playlist_names(self, records, allow_stereo=False):
+    def _validated_audio_playlist_names(self, records, allow_stereo=False, *, reading=False):
         """Corroborate every channel playlist against live Audio identities.
 
         Descriptor channel indexes, widths, metadata and both catalogue
@@ -2680,7 +4032,9 @@ class ProToolsSession:
             raise ValueError("Track name cannot be empty: unverified anonymous mono track catalog (missing or ambiguous 0x1015).")
         count = sum(isinstance(item, PTBlock) and item.content_type == 0x1014
                     for item in roots[0].items)
-        identities = self._validated_audio_track_identities(count, allow_stereo=allow_stereo)
+        identities = self._validated_audio_track_identities(
+            count, allow_stereo=allow_stereo or (reading and len(records) > count),
+            reading_playlists=reading)
         expected = [name for name, width in identities for _ in range(width)]
         if len(expected) != len(records):
             raise ValueError("Audio channel identities do not match the main playlist count.")
@@ -2700,7 +4054,7 @@ class ProToolsSession:
         if any(not name for _, name, _ in result):
             if not allow_anonymous:
                 raise ValueError("Track name cannot be empty.")
-            names = self._validated_audio_playlist_names(result)
+            names = self._validated_audio_playlist_names(result, reading=True)
             result = [(playlist, name, events)
                       for (playlist, _, events), name in zip(result, names)]
         return result
@@ -2734,8 +4088,329 @@ class ProToolsSession:
             playlist.items[0] = prepared
         return len(plans)
 
+    def _playlist_root(self, content_type, label="MIDI"):
+        roots = self._root_blocks(content_type)
+        if not roots:
+            return None
+        if (len(roots) != 1 or roots[0].block_type != 1 or not roots[0].items
+                or not isinstance(roots[0].items[0], (bytes, bytearray))
+                or len(roots[0].items[0]) < 4 or getattr(self, "is_bigendian", False)):
+            raise ValueError(f"Invalid or unsupported {label} root 0x{content_type:04x}.")
+        return roots[0]
+
+    def _playlist_list(self, parent, child, label="MIDI"):
+        root = self._playlist_root(parent, label)
+        if root is None:
+            return []
+        count, = struct.unpack_from("<I", root.items[0])
+        items = root.items[1:]
+        if (len(root.items[0]) != 4 or len(items) != count
+                or any(not isinstance(b, PTBlock) or b.content_type != child for b in items)):
+            raise ValueError(f"Inconsistent {label} list 0x{parent:04x}.")
+        return items
+
+    @staticmethod
+    def _playlist_label(data, label="MIDI"):
+        if not isinstance(data, (bytes, bytearray)) or len(data) < 4:
+            raise ValueError(f"Truncated {label} name length.")
+        end = 4 + struct.unpack_from("<I", data)[0]
+        if end > len(data):
+            raise ValueError(f"Truncated {label} name.")
+        return data[4:end].decode("utf-8").rstrip("\x00"), data[end:]
+
+    @staticmethod
+    def _video_region(region):
+        """Decode three frame fields independently of the Audio Sync Point layout."""
+        if (region.block_type != 1 or len(region.items) != 2
+                or not isinstance(region.items[0], PTBlock)
+                or region.items[0].content_type != 0x2628 or region.items[0].block_type != 4
+                or len(region.items[0].items) != 1
+                or not isinstance(region.items[1], (bytes, bytearray))
+                or len(region.items[1]) != 5):
+            raise ValueError("Invalid video clip definition.")
+        name, data = ProToolsSession._playlist_label(region.items[0].items[0], "video")
+        if (not name or "\0" in name or len(data) < 5 or data[0] not in (0, 1)
+                or data[1] & 15 != 2 or data[2] & 15 or data[4] not in (0, 8)):
+            raise ValueError("Unsupported video clip attributes.")
+        widths = (data[1] >> 4, data[2] >> 4, data[3] >> 4, data[3] & 15)
+        if not widths[1] or max(widths) > 8:
+            raise ValueError("Invalid video frame field widths.")
+        pos = 5
+        values = []
+        for width in widths:
+            values.append(int.from_bytes(data[pos:pos+width], "little"))
+            pos += width
+        offset, length, source, _ = values
+        suffix = bytes.fromhex("feff00000000ffff04000400") + bytes(21) + b"\xff" * 4 + bytes(2)
+        if not length or data[pos:] != b"\xff" * data[4] + suffix:
+            raise ValueError("Invalid video frame range or suffix.")
+        return name, offset, length, source if widths[2] else None
+
+    def get_video_clips(self):
+        """Read visible video placements in frame order, without loading a movie.
+
+        source_index is the video region ordinal, not a media file index.
+        position_frames is session-relative; timecode includes Session Start.
+        physical_filename is None if no unique matching media stem exists.
+        """
+        import re
+
+        events = []
+        for track in self._playlist_list(0x1055, 0x1053, "video"):
+            if track.block_type != 1 or not track.items:
+                raise ValueError("Invalid video playlist.")
+            name, count = self._playlist_label(track.items[0], "video")
+            if len(count) != 4 or struct.unpack("<I", count)[0] != len(track.items) - 1:
+                raise ValueError("Inconsistent video event count.")
+            for event in track.items[1:]:
+                if (not isinstance(event, PTBlock) or event.content_type != 0x1051
+                        or event.block_type != 1 or len(event.items) != 1
+                        or not isinstance(event.items[0], PTBlock)
+                        or event.items[0].content_type != 0x104f
+                        or event.items[0].block_type != 10 or len(event.items[0].items) != 1):
+                    raise ValueError("Invalid video event structure.")
+                data = event.items[0].items[0]
+                if (not isinstance(data, (bytes, bytearray)) or len(data) != 35
+                        or data[14:16] != b"\x10\x03"):
+                    raise ValueError("Unsupported video event timebase.")
+                events.append((name, struct.unpack_from("<I", data, 2)[0],
+                               int.from_bytes(data[7:14], "little")))
+        if not events:
+            return []
+        _, origin, engine = self._session_start_fields()
+        definitions = self._playlist_list(0x262e, 0x262d, "video")
+        # Multiple cuts may share one film. Do not substitute the ordinal
+        # of the physical catalog, or pick a file when stems are ambiguous.
+        by_stem = {}
+        for filename, _ in self._catalog_media_paths(0x1006):
+            by_stem.setdefault(os.path.splitext(filename)[0], []).append(filename)
+        clips = []
+        decoded = {}
+        for track, index, position in events:
+            if index >= len(definitions):
+                raise ValueError("Video event references an unknown video clip.")
+            if index not in decoded:
+                name, offset, length, source = self._video_region(definitions[index])
+                stem = name
+                while stem not in by_stem:
+                    part = re.search(r"-[0-9]+\Z", stem)
+                    if not part:
+                        break
+                    stem = stem[:part.start()]
+                candidates = by_stem.get(stem, [])
+                filename = candidates[0] if len(candidates) == 1 else None
+                decoded[index] = {
+                    "name": filename or name, "clip_name": name, "physical_filename": filename,
+                    "source_index": index, "source_offset_frames": offset,
+                    "length_frames": length, "source_start_frames": source,
+                }
+            clips.append({**decoded[index], "track": track, "position_frames": position,
+                          "timecode": engine._format_frames(origin + position)})
+        return sorted(clips, key=lambda row: row["position_frames"])
+
+    def _midi_playlists(self):
+        for track in self._playlist_list(0x1058, 0x1057):
+            if track.block_type not in (3, 4) or not track.items:
+                raise ValueError("Unsupported MIDI playlist 0x1057.")
+            name, header = self._playlist_label(track.items[0])
+            events = [b for b in track.items[1:]
+                      if isinstance(b, PTBlock) and b.content_type == 0x1056]
+            if len(header) != 4 or struct.unpack("<I", header)[0] != len(events):
+                raise ValueError("Inconsistent MIDI playlist event count.")
+            yield name, events
+
+    def get_midi_tracks(self):
+        """Return main MIDI playlist names, including empty and Instrument lanes."""
+        return [name for name, _ in self._midi_playlists()]
+
+    @staticmethod
+    def _midi_placement(event):
+        if (event.block_type != 1 or len(event.items) != 1
+                or not isinstance(event.items[0], PTBlock)
+                or event.items[0].content_type != 0x104f or event.items[0].block_type != 10
+                or len(event.items[0].items) != 1):
+            raise ValueError("Invalid MIDI placement 0x1056.")
+        raw = event.items[0].items[0]
+        if (not isinstance(raw, (bytes, bytearray)) or len(raw) != 35
+                or raw[15:22] != b"\x03\xfe\xff\x00\x00\x01\x00"):
+            raise ValueError("Unsupported MIDI 0x104f event layout.")
+        clip_id, anchor = struct.unpack_from("<IxQ", raw, 2)
+        if anchor >> 62 > 1:
+            raise ValueError("Unknown MIDI placement timebase.")
+        if anchor & _TICK_ANCHOR_FLAG:
+            return clip_id, "ticks", anchor - _TICK_ANCHOR_FLAG - _MUSICAL_ZERO_TICKS
+        return clip_id, "samples", anchor
+
+    def _midi_definition(self, definition):
+        # 1056/104f points to a region ordinal, NOT directly to a sequence.
+        if (definition.block_type != 1 or len(definition.items) != 2
+                or not isinstance(definition.items[0], PTBlock)
+                or definition.items[0].content_type != 0x2628
+                or len(definition.items[0].items) != 1
+                or not isinstance(definition.items[1], (bytes, bytearray))
+                or len(definition.items[1]) != 4):
+            raise ValueError("Invalid MIDI region 0x2633.")
+        region, link = definition.items
+        sequence_id, = struct.unpack("<I", link)
+        name, raw = self._playlist_label(region.items[0])
+        if (region.block_type == 5 and raw[:5] == b"\x00\x01\x30\x00\x00"
+                and self._has_compact_region_suffix(raw, 8)):
+            return name, sequence_id, "ticks", 0, int.from_bytes(raw[5:8], "little"), 0
+        if (region.block_type != 2 or len(raw) < 10 or raw[:2] not in (b"\x00\x50", b"\x00\x51")
+                or raw[2] not in (0x20, 0x30, 0x40)
+                or raw[3] not in (0, 0x33, 0x44, 0x55, 0x88) or raw[4] != 8):
+            raise ValueError("Unsupported MIDI region attributes.")
+        end = 10 + (raw[2] >> 4)
+        suffix = end + 2 * (raw[3] >> 4)
+        if raw[suffix:] != (b"\xff" * 8 + bytes.fromhex("feff00000000ffff04000400")
+                            + bytes(21) + b"\xff" * 4):
+            raise ValueError("Invalid MIDI region suffix.")
+        offset = int.from_bytes(raw[5:10], "little") - _MUSICAL_ZERO_TICKS
+        span = int.from_bytes(raw[10:end], "little")
+        unit = "ticks" if raw[1] == 0x51 else "samples"
+        return name, sequence_id, unit, offset, span, _MUSICAL_ZERO_TICKS
+
+    def _midi_note_lists(self):
+        """Index only framed MdNLB lists inside the root 0x2000 MdChun stream."""
+        root = self._playlist_root(0x2000)
+        if root is None or len(root.items) != 1:
+            raise ValueError("Missing or invalid MIDI sequence stream 0x2000.")
+        raw = root.items[0]
+        count, = struct.unpack_from("<I", raw)
+        pos = 4
+        sequences = []
+        for _ in range(count):
+            if pos + 12 > len(raw) or raw[pos:pos + 8] != b"MdChun\x01\x00":
+                raise ValueError("Invalid MIDI MdChun header.")
+            size, = struct.unpack_from("<I", raw, pos + 8)
+            start = pos + 12
+            pos = start + size
+            if pos > len(raw) or size < 11 or raw[start:start + 7] != b"MdNLB\x03\x00":
+                raise ValueError("Invalid MIDI MdNLB header or chunk bounds.")
+            length, = struct.unpack_from("<I", raw, start + 7)
+            start += 11
+            end = start + length
+            if end > pos or length < 22:
+                raise ValueError("Invalid MIDI MdNLB size.")
+            notes, = struct.unpack_from("<I", raw, start)
+            start += 4
+            # Auxiliary records can retain different, older note values.
+            # Never substitute them for the active list or emit them twice.
+            aux = start + 35 * notes
+            trailer = aux + 8 + 11 * notes
+            if trailer + 10 > end or struct.unpack_from("<II", raw, aux) != (notes, 11):
+                raise ValueError("Inconsistent MIDI note count or auxiliary record size.")
+            copies, version, stride = struct.unpack_from("<IHI", raw, trailer)
+            if (copies != notes or (version, stride) not in ((1, 1), (3, 18))
+                    or trailer + 10 + notes * stride != end):
+                raise ValueError("Invalid MIDI note trailer.")
+            sequences.append((start, notes, version))
+        if pos != len(raw):
+            raise ValueError("Inconsistent MIDI sequence stream size.")
+        return root, sequences
+
+    @staticmethod
+    def _midi_notes(raw, sequence, unit, origin):
+        start, count, _ = sequence
+        notes = []
+        flag = _TICK_ANCHOR_FLAG if unit == "ticks" else 0
+        for i in range(count):
+            pos, pitch, duration, velocity, release = struct.unpack_from(
+                "<QBQBB", raw, start + 35 * i
+            )
+            if (pos >> 62 != flag >> 62 or duration >> 62 != flag >> 62
+                    or max(pitch, velocity, release) > 127):
+                raise ValueError("Invalid MIDI note data or inconsistent timebase.")
+            notes.append({"position": pos - flag - origin, "duration": duration - flag,
+                          "pitch": pitch, "velocity": velocity, "release_velocity": release})
+        return notes
+
+    def get_timeline_midi_clips(self):
+        """Read one MIDI entry per main placement, in playlist and event order.
+
+        The timebase ("samples" or "ticks", 960000 per quarter) applies to
+        start, length, source_offset and all notes. Positions are relative
+        to the sequence origin, not absolute playback times. The active
+        source notes are not cropped to the clip, merged or quantized.
+        """
+        placements = [(track, *self._midi_placement(event))
+                      for track, events in self._midi_playlists() for event in events]
+        if not placements:
+            return []
+        definitions = self._playlist_list(0x2634, 0x2633)
+        root, sequences = self._midi_note_lists()
+        rows = []
+        for track, clip_id, unit, start in placements:
+            if clip_id >= len(definitions):
+                raise ValueError("MIDI placement references an unknown clip ID.")
+            name, seq, clock, offset, length, origin = self._midi_definition(definitions[clip_id])
+            if unit != clock or seq >= len(sequences):
+                raise ValueError("Inconsistent MIDI region timebase or sequence ID.")
+            rows.append({
+                "track": track, "clip_id": clip_id, "clip_name": name,
+                "sequence_id": seq, "timebase": unit, "start": start,
+                "length": length, "source_offset": offset,
+                "notes": self._midi_notes(root.items[0], sequences[seq], unit, origin),
+            })
+        return rows
+
+    def set_midi_note_pitch(self, clip_id, note_index, pitch):
+        """Change a single active note on an unshared native MIDI sequence.
+
+        Both indexes are zero-based as in get_timeline_midi_clips(). The
+        auxiliary note history, original durations, timing and all opaque
+        controller data are preserved. No insertion, reordering or retiming.
+        """
+        for label, value in (("clip_id", clip_id), ("note_index", note_index), ("pitch", pitch)):
+            if not isinstance(value, int) or isinstance(value, bool):
+                raise TypeError(f"{label} must be an integer.")
+            if value < 0 or (label == "pitch" and value > 127):
+                raise ValueError(f"Invalid MIDI {label}.")
+
+        definitions = self._playlist_list(0x2634, 0x2633)
+        if clip_id >= len(definitions):
+            raise ValueError("Unknown MIDI clip ID.")
+        _, seq, unit, _, _, origin = self._midi_definition(definitions[clip_id])
+        root, sequences = self._midi_note_lists()
+        if seq >= len(sequences):
+            raise ValueError("Unknown MIDI sequence ID.")
+        start, count, version = sequences[seq]
+        if note_index >= count:
+            raise ValueError("Unknown MIDI note index.")
+        if version != 1 or origin != _MUSICAL_ZERO_TICKS:
+            raise NotImplementedError("This MIDI sequence profile is supported for reading only.")
+        # Include hidden playlists and unused region definitions when ruling
+        # out shared data. Only a unique, visible instance may be modified.
+        visible = [event for _, events in self._midi_playlists() for event in events
+                   if self._midi_placement(event)[0] == clip_id]
+        if len(visible) != 1 or self._midi_placement(visible[0])[1] != unit:
+            raise ValueError("MIDI editing requires one matching main placement.")
+        for block in self._content_root_items():
+            if not isinstance(block, PTBlock):
+                continue
+            for event in block.get_all_blocks(0x1056):
+                if event is not visible[0] and self._midi_placement(event)[0] == clip_id:
+                    raise ValueError("Cannot edit a MIDI clip with shared placements.")
+            for definition in block.get_all_blocks(0x2633):
+                if (definition is not definitions[clip_id]
+                        and self._midi_definition(definition)[1] == seq):
+                    raise ValueError("Cannot edit a shared MIDI sequence.")
+        raw = root.items[0]
+        notes = self._midi_notes(raw, sequences[seq], unit, origin)
+        target = notes[note_index]
+        if target["pitch"] == pitch:
+            return
+        for other in notes:
+            if (other["pitch"] == pitch
+                    and other["position"] < target["position"] + target["duration"]
+                    and target["position"] < other["position"] + other["duration"]):
+                raise ValueError("MIDI pitch change would overlap another note of the same pitch.")
+        edited = bytearray(raw)
+        edited[start + 35 * note_index + 8] = pitch
+        root.items[0] = edited
+
     def get_markers(self, marker_track_name=None, *, include_comments=False):
-        """Return validated point markers, optionally for one marker track.
+        """Return validated location starts, optionally for one marker track.
 
         ``marker_track_name`` is the visible Pro Tools marker-ruler name.  The
         filter is read-only and uses the verified native marker-track catalogue;
@@ -2744,8 +4419,8 @@ class ProToolsSession:
         Example: ``[{'index': 1, 'name': 'Intro',
         'timecode': '00:00:10:00'}]``.
 
-        ``include_comments=True`` adds ``comment`` on the verified legacy
-        point-marker profile, validating both native UTF-8 copies. Unknown
+        ``include_comments=True`` adds ``comment`` on verified
+        point-marker profiles, validating both native UTF-8 copies. Unknown
         comment layouts are refused, not silently reported as empty.
         """
         if not isinstance(include_comments, bool):
@@ -2768,10 +4443,11 @@ class ProToolsSession:
 
         engine = TimecodeEngine(self.sample_rate, self.frame_rate_enum)
         markers = []
+        tick_markers = []
         seen_indices = set()
 
         for container in self._root_blocks(0x2030):
-            layout = self._marker_container_layout(container)
+            layout = self._marker_container_layout(container, reading=True)
             if layout is None:
                 continue
 
@@ -2813,60 +4489,70 @@ class ProToolsSession:
                         raise ValueError("Invalid marker-track assignment payload.")
                     if track_id != requested_track_id:
                         continue
-                result = {
-                    'index': m_idx,
-                    'name': name,
-                    'timecode': engine.samples_to_timecode(tc_samples),
-                }
+                result = {'index': m_idx, 'name': name, 'timecode': None}
+                if tc_samples >> 62 == 1:
+                    tick_markers.append((result, tc_samples - _TICK_ANCHOR_FLAG
+                                         - _MUSICAL_ZERO_TICKS))
+                else:
+                    result['timecode'] = engine.samples_to_timecode(tc_samples)
                 if include_comments:
-                    result['comment'] = self._decode_legacy_marker_comment(child)
+                    result['comment'] = self._decode_point_comment(child)
                 markers.append(result)
+        if tick_markers:
+            samples = self._samples_at_ticks(tick for _, tick in tick_markers)
+            for result, tick in tick_markers:
+                result['timecode'] = engine.samples_to_timecode(samples[tick])
         return markers
 
     @staticmethod
-    def _decode_legacy_marker_comment(marker):
-        """Read both comment copies in the native one-property point profile.
-
-        The primary length is at +60 after the two timestamps (not +61 as
-        in the contributor's distinct modern profile). The UUID envelope
-        follows the secondary copy, so its location shifts with UTF-8 size.
-        No original file offsets or presence-only profile inference is used.
-        """
+    def _decode_point_comment(marker):
+        """Validate both copies of a point comment and the intervening properties."""
         def fail(reason):
             raise ValueError("Unsupported marker comment profile (%s)." % reason)
 
         if (not isinstance(marker, PTBlock) or marker.content_type != 0x2077
-                or marker.block_type != 0x12 or len(marker.items) != 7):
-            fail("legacy one-property shape required")
+                or marker.block_type != 0x12 or len(marker.items) < 7):
+            fail("legacy one-property shape or known point profile required")
+        primary, secondary, assignment = marker.items[0], marker.items[-5], marker.items[-1]
+        if (not isinstance(primary, (bytes, bytearray)) or len(primary) < 136
+                or struct.unpack_from("<I", primary, 2)[0] not in (0x0903, 0x080f, 0x0901, 0x0101, 0x0103)
+                or not isinstance(secondary, (bytes, bytearray))
+                or not isinstance(assignment, (bytes, bytearray))
+                or len(assignment) != 8 or struct.unpack_from("<I", assignment)[0] not in (0, 1)):
+            fail("point payloads")
+        nlen = struct.unpack_from("<I", primary, 6)[0]
+        timestamp_offset = 10 + nlen
+        middle = timestamp_offset + 16
+        if middle + 54 > len(primary):
+            fail("primary bounds")
+        count = struct.unpack_from("<I", primary, middle + 50)[0]
+        if (not count or count != len(marker.items) - 6
+                or struct.unpack_from("<I", primary, len(primary) - 4)[0] != count):
+            fail("one-property shape or matching native property counts required")
         for position, block_type, content_type, size in (
-                (1, 3, 0x2506, 8), (3, 1, 0x4826, 7),
-                (4, 1, 0x4826, 7), (5, 1, 0x4827, 28)):
+                *((i, 3, 0x2506, 8) for i in range(1, count + 1)),
+                (-4, 1, 0x4826, 7), (-3, 1, 0x4826, 7), (-2, 1, 0x4827, 28)):
             child = marker.items[position]
             if (not isinstance(child, PTBlock) or child.block_type != block_type
                     or child.content_type != content_type or len(child.items) != 1
                     or not isinstance(child.items[0], (bytes, bytearray))
                     or len(child.items[0]) != size):
                 fail("child geometry")
-        primary, secondary, assignment = (
-            marker.items[0], marker.items[2], marker.items[-1])
-        if (not isinstance(primary, (bytes, bytearray)) or len(primary) < 136
-                or primary[2:6] != b"\x03\x09\x00\x00"
-                or not isinstance(secondary, (bytes, bytearray))
-                or not isinstance(assignment, (bytes, bytearray))
-                or len(assignment) != 8 or assignment[:4] != bytes(4)):
-            fail("point payloads")
-        nlen = struct.unpack_from("<I", primary, 6)[0]
-        timestamp_offset = 10 + nlen
-        length_offset = timestamp_offset + 16 + 60
-        if length_offset + 4 > len(primary):
-            fail("primary bounds")
         first, second = struct.unpack_from("<qq", primary, timestamp_offset)
         if first < 0 or first != second:
             fail("point timestamps")
-        length = struct.unpack_from("<I", primary, length_offset)[0]
-        if len(primary) != 136 + nlen + length:
+        # One byte per property, then a length-prefixed settings vector.
+        # Neither the property count nor this vector is a constant.
+        vector = middle + 54 + count
+        if vector + 4 > len(primary):
+            fail("property vector")
+        slot = vector + 4 + struct.unpack_from("<I", primary, vector)[0]
+        if slot + 4 > len(primary):
+            fail("primary bounds")
+        length = struct.unpack_from("<I", primary, slot)[0]
+        if len(primary) != slot + 50 + length:
             fail("primary length")
-        if (len(secondary) < 51 or secondary[:4] != bytes(4)
+        if (len(secondary) < 51 or struct.unpack_from("<I", secondary)[0] not in (0, 1, 2, 4)
                 or struct.unpack_from("<I", secondary, 4)[0] != length
                 or len(secondary) != 51 + length):
             fail("secondary length")
@@ -2874,7 +4560,7 @@ class ProToolsSession:
         if (secondary[end:end + 15] != bytes(13) + b"\xff\xff"
                 or secondary[end + 31:] != b"\xff" * 12):
             fail("UUID envelope")
-        text = bytes(primary[length_offset + 4:length_offset + 4 + length])
+        text = bytes(primary[slot + 4:slot + 4 + length])
         if text != bytes(secondary[8:end]):
             fail("comment copies disagree")
         try:
@@ -2884,6 +4570,58 @@ class ProToolsSession:
         if "\x00" in comment:
             fail("NUL in comment")
         return comment
+
+    def _marker_color_block(self, index):
+        if isinstance(index, bool) or not isinstance(index, int):
+            raise TypeError("Marker index must be an integer.")
+        if not 1 <= index <= 0xffff:
+            raise ValueError("Marker index must be between 1 and 65535.")
+        found = []
+        for root in self._root_blocks(0x2030):
+            layout = self._marker_container_layout(root, reading=True)
+            if layout is None:
+                continue
+            for marker in layout[1]:
+                if (not marker.items or not isinstance(marker.items[0], (bytes, bytearray))
+                        or len(marker.items[0]) < 2):
+                    raise ValueError("Invalid marker index field.")
+                if struct.unpack_from("<H", marker.items[0])[0] == index:
+                    found.append(marker)
+        if len(found) != 1:
+            raise ValueError("Expected a unique marker with index %d." % index)
+        marker = found[0]
+        colors = [item for item in marker.items
+                  if isinstance(item, PTBlock) and item.content_type == 0x4826]
+        if (marker.block_type != 0x12 or len(colors) != 2 or marker.items[-4:-2] != colors
+                or not isinstance(marker.items[-2], PTBlock)
+                or marker.items[-2].content_type != 0x4827
+                or any(c.block_type != 1 or len(c.items) != 1
+                       or not isinstance(c.items[0], (bytes, bytearray))
+                       or len(c.items[0]) != 7 for c in colors)
+                or colors[0].items[0][0] != 1):
+            raise ValueError("Unsupported marker color layout.")
+        return colors[0]
+
+    def get_marker_color(self, index):
+        """Return the high bytes of the three UInt16 color components as RGB."""
+        return tuple(self._marker_color_block(index).items[0][2::2])
+
+    def set_marker_color(self, index, color):
+        """Replace just the primary color using RGB or a native seven-byte record."""
+        if isinstance(color, (bytes, bytearray)):
+            value = bytes(color)
+            if len(value) != 7 or value[0] != 1:
+                raise ValueError("Native marker color must be 7 bytes starting with 0x01.")
+        else:
+            if (not isinstance(color, (list, tuple)) or len(color) != 3
+                    or any(isinstance(c, bool) or not isinstance(c, int)
+                           or not 0 <= c <= 255 for c in color)):
+                raise ValueError("Marker RGB must contain three integers in 0..255.")
+            value = struct.pack("<BHHH", 1, *(c << 8 for c in color))
+        block = self._marker_color_block(index)
+        if value != block.items[0]:
+            block.items[0] = bytearray(value)
+        return value
 
     def _validated_marker_track_names(self):
         """Return the native marker-ruler ordinal-to-name catalogue.
@@ -2944,7 +4682,7 @@ class ProToolsSession:
             raise ValueError("No verified marker-track catalogue found.")
         return tracks
 
-    def _marker_container_layout(self, container):
+    def _marker_container_layout(self, container, *, reading=False):
         """Validate a root 0x2030 marker ruler and return its direct markers.
 
         Root 0x2030 blocks are generic containers, so a non-marker-shaped block
@@ -2955,10 +4693,14 @@ class ProToolsSession:
             return None
 
         items = container.items
+        # Older type-4 rulers have four trailer bytes, and no track ID.
+        # They are never candidates for legacy type-5 creation/deletion.
+        short = reading and container.block_type == 4
+        trailer_size = 4 if short else 8
         if (
             len(items) == 1
             and isinstance(items[0], (bytes, bytearray))
-            and len(items[0]) == 12
+            and len(items[0]) == 4 + trailer_size
         ):
             count = struct.unpack_from("<I", items[0], 0)[0]
             if count != 0:
@@ -2977,7 +4719,9 @@ class ProToolsSession:
             or not isinstance(items[0], (bytes, bytearray))
             or len(items[0]) != 4
             or not isinstance(items[-1], (bytes, bytearray))
-            or len(items[-1]) != 8
+            or len(items[-1]) != trailer_size
+            or (short and any(not isinstance(m, PTBlock) or m.block_type != 14
+                              for m in items[1:-1]))
             or any(
                 not isinstance(item, PTBlock) or item.content_type != 0x2077
                 for item in items[1:-1]
@@ -2994,7 +4738,416 @@ class ProToolsSession:
             )
         return count, marker_blocks
 
-    def _decode_audio_clip_payload(self, payload):
+    def _musical_map_blocks(self, container_id, map_id, container_type, map_type, *, editing):
+        """Find the direct and nested maps; never choose between conflicting copies."""
+        containers = self._root_blocks(container_id)
+        roots = self._root_blocks(map_id)
+        if not containers and not roots:
+            return ()
+        label = f"0x{map_id:04x}"
+        if len(containers) > 1 or len(roots) > 1:
+            raise ValueError(f"Duplicate {label} musical map or container.")
+        nested = [item for parent in containers for item in parent.items
+                  if isinstance(item, PTBlock) and item.content_type == map_id]
+        if len(nested) != len(containers):
+            raise ValueError(f"Expected one direct {label} map in its container.")
+        blocks = tuple(nested + roots)
+        for block in blocks:
+            if len(block.items) != 1 or not isinstance(block.items[0], (bytes, bytearray)):
+                raise ValueError(f"Expected a flat {label} musical map.")
+        if len(blocks) == 2 and blocks[0].items[0] != blocks[1].items[0]:
+            raise ValueError(f"Conflicting nested and root {label} musical maps.")
+        if editing and (len(blocks) != 2 or containers[0].block_type != container_type
+                        or any(b.block_type != map_type or not isinstance(b.items, list)
+                               for b in blocks)):
+            raise ValueError(f"Editing requires a verified nested and root {label} pair.")
+        return blocks
+
+    def _validated_tempo_payload(self, *, editing=False):
+        """Resolve and validate the complete native Const/TMS record stream."""
+        blocks = self._musical_map_blocks(0x2718, 0x2028, 2, 3, editing=editing)
+        if not blocks:
+            return (), None, []
+        raw = bytes(blocks[0].items[0])
+        if len(raw) < 93:
+            raise ValueError("Truncated 0x2028 tempo map.")
+        size, count = struct.unpack_from("<II", raw, 7)
+        if (raw[:7] != b"Tempo\x02\x00" or raw[15:19] != bytes(4)
+                or count == 0 or size != 61 * count + 4
+                or len(raw) != 32 + 61 * count or raw[-13:-8] != bytes(5)
+                or struct.unpack_from("<d", raw, len(raw) - 8)[0] != self.sample_rate):
+            raise ValueError("Unsupported 0x2028 header, counters or trailer.")
+        changes = []
+        for i in range(count):
+            record = raw[19 + 61 * i:80 + 61 * i]
+            ticks = int.from_bytes(record[30:35], "little") - _MUSICAL_ZERO_TICKS
+            bpm = struct.unpack_from("<d", record, 40)[0]
+            beat_ticks = struct.unpack_from("<I", record, 48)[0]
+            expected = bytearray(_TEMPO_RECORD_TEMPLATE)
+            expected[21] = expected[39] = 1 if i == 0 else 0
+            expected[30:35] = record[30:35]
+            expected[40:48] = record[40:48]
+            if beat_ticks in (240_000, 360_000):
+                expected[48:52] = record[48:52]
+            if bytes(expected) != record:
+                raise ValueError("Unsupported native tempo record framing or flags.")
+            if not math.isfinite(bpm) or bpm <= 0:
+                raise ValueError("Tempo BPM must be finite and positive.")
+            if (ticks < 0 or (i == 0 and ticks != 0)
+                    or (changes and ticks <= changes[-1]["position_ticks"])):
+                raise ValueError("Tempo positions must start at 0 and strictly increase.")
+            change = {"position_ticks": ticks, "beats": ticks / _TICKS_PER_QUARTER,
+                      "bpm": bpm}
+            if beat_ticks != _TICKS_PER_QUARTER:
+                change["beat_length_ticks"] = beat_ticks
+            changes.append(change)
+        return blocks, raw, changes
+
+    def get_tempo_map(self):
+        """Read tempo changes: position_ticks, quarter-note beats and BPM.
+
+        BPM counts the stored beat unit. A non-quarter unit is returned as
+        beat_length_ticks; positions in beats always count quarter notes.
+        Positions are relative to the musical epoch (beat 0), not an assumed
+        session-start timecode. Read the stored map regardless of Manual Tempo
+        mode; this method does not infer which transport mode is active.
+        """
+        return self._validated_tempo_payload()[2]
+
+    def set_tempo_map(self, changes):
+        """Replace a verified native map with {position_ticks, bpm} mappings.
+
+        The optional derived 'beats' key from get_tempo_map() is ignored.
+        On maps containing non-quarter pulses, pass back every position and
+        beat_length_ticks exactly as read. Only the BPMs can then change.
+        Update both the nested map and its identical root-level mirror.
+        Preserve transport mode, manual tempo and all other session data.
+        Does not create a missing map, infer ramps, or move audio placements.
+        48 kHz output was opened and saved in Pro Tools. The 44.1 kHz
+        profile is checked against native change records at byte level.
+        """
+        blocks, raw, original = self._validated_tempo_payload(editing=True)
+        if not blocks:
+            raise ValueError("The session has no tempo map to replace.")
+        if self.is_bigendian or self.sample_rate not in _MUSICAL_WRITE_RATES:
+            raise NotImplementedError("Tempo editing requires a 44.1 or 48 kHz little-endian profile.")
+        # Native saves maintain a second map at the root. Updating only the
+        # nested copy passes API readback but Pro Tools discards that change.
+        block, mirror = blocks
+        fixed_units = any("beat_length_ticks" in row for row in original)
+        records = []
+        previous = -1
+        for item in changes:
+            if (not isinstance(item, Mapping)
+                    or not {"position_ticks", "bpm"} <= set(item)
+                    or set(item) - {"position_ticks", "bpm", "beats", "beat_length_ticks"}):
+                raise ValueError("Tempo changes require position_ticks and bpm.")
+            ticks = item["position_ticks"]
+            if isinstance(ticks, bool) or not isinstance(ticks, int):
+                raise TypeError("Tempo positions must be integer musical ticks.")
+            if not 0 <= ticks <= 0xffffffffff - _MUSICAL_ZERO_TICKS:
+                raise ValueError("Tempo position exceeds the native UInt40 clock.")
+            if ticks <= previous or (not records and ticks != 0):
+                raise ValueError("Tempo positions must start at 0 and strictly increase.")
+            if isinstance(item["bpm"], bool):
+                raise TypeError("Tempo BPM must be a finite number.")
+            bpm = float(item["bpm"])
+            if not math.isfinite(bpm) or bpm <= 0:
+                raise ValueError("Tempo BPM must be finite and positive.")
+            unit = item.get("beat_length_ticks", _TICKS_PER_QUARTER)
+            if isinstance(unit, bool) or not isinstance(unit, int):
+                raise TypeError("beat_length_ticks must be an integer.")
+            if fixed_units:
+                # Keep the actual record, including its unit and clock. A
+                # missing non-quarter unit must not silently change the beat.
+                i = len(records)
+                if (i >= len(original) or ticks != original[i]["position_ticks"]
+                        or unit != original[i].get("beat_length_ticks", _TICKS_PER_QUARTER)):
+                    raise ValueError("Non-quarter tempo framing requires unchanged positions and units.")
+                record = bytearray(raw[19 + 61*i:80 + 61*i])
+            else:
+                if unit != _TICKS_PER_QUARTER:
+                    raise ValueError("Cannot change the tempo beat unit.")
+                record = bytearray(_TEMPO_RECORD_TEMPLATE)
+                record[21] = record[39] = 0 if records else 1
+                record[30:35] = (_MUSICAL_ZERO_TICKS + ticks).to_bytes(5, "little")
+            struct.pack_into("<d", record, 40, bpm)
+            records.append(record)
+            previous = ticks
+            if 32 + 61 * len(records) > 0xffffffff - 2:
+                raise OverflowError("Tempo map exceeds the PTX block size.")
+        if not records:
+            raise ValueError("Tempo map cannot be empty.")
+        if fixed_units and len(records) != len(original):
+            raise ValueError("Non-quarter tempo framing requires the original event count.")
+        header = bytearray(raw[:19])
+        struct.pack_into("<II", header, 7, 61 * len(records) + 4, len(records))
+        updated = header + b"".join(records) + raw[-13:]
+        if bytes(updated) != raw:
+            mirrored = bytearray(updated)
+            block.items[0] = updated
+            mirror.items[0] = mirrored
+        return len(records)
+
+    @staticmethod
+    def _musical_number(value, label):
+        if isinstance(value, bool) or not isinstance(value, (int, float, Fraction)):
+            raise TypeError(label + " must be a finite number.")
+        if isinstance(value, float) and not math.isfinite(value):
+            raise ValueError(label + " must be finite.")
+        value = Fraction(value)
+        if value < 0:
+            raise ValueError(label + " must be non-negative.")
+        return value
+
+    def _quarter_beats(self, value, label):
+        """Undo only the exact float rendering of a native integer tick.
+
+        A tick expressed as beats by get_tempo_map() is often not exactly
+        representable as a binary float. At a half-sample boundary that small
+        error can move the event one sample earlier. Sub-tick inputs and
+        explicit Fractions retain their full precision.
+        """
+        beats = self._musical_number(value, label)
+        if isinstance(value, float):
+            ticks = beats * _TICKS_PER_QUARTER
+            if ticks <= 0xffffffffff - _MUSICAL_ZERO_TICKS:
+                nearest = TimecodeEngine._round_ratio(ticks.numerator, ticks.denominator)
+                if nearest / _TICKS_PER_QUARTER == value:
+                    return Fraction(nearest, _TICKS_PER_QUARTER)
+        return beats
+
+    def _tempo_segments(self):
+        """Validate the full map, but accumulate only the requested prefix.
+
+        A long ramp can have thousands of distinct Float64 denominators.
+        Keeping every exact partial sum consumes quadratic space.
+        """
+        changes = self.get_tempo_map()
+        if not changes:
+            raise ValueError("The session has no tempo map.")
+        minute = 60 * self.sample_rate
+        for i, row in enumerate(changes):
+            end = changes[i + 1]["position_ticks"] if i + 1 < len(changes) else None
+            bpm_n, bpm_d = row["bpm"].as_integer_ratio()
+            unit = row.get("beat_length_ticks", _TICKS_PER_QUARTER)
+            yield row["position_ticks"], end, Fraction(minute * bpm_d, unit * bpm_n)
+
+    def beats_to_samples(self, beats):
+        """Quarter-note beats from musical origin -> integer relative samples.
+
+        Integrate stored tempo steps exactly, then round once (half up).
+        This is not an absolute timeline offset or a bar-number conversion.
+        """
+        ticks = self._quarter_beats(beats, "beats") * _TICKS_PER_QUARTER
+        return self._samples_at_ticks((ticks,))[ticks]
+
+    def _samples_at_ticks(self, positions):
+        """Convert all requested positions with one pass over the tempo map."""
+        positions = sorted(set(positions))
+        if not positions:
+            return {}
+        segments = self._tempo_segments()
+        start, end, rate = next(segments)
+        prefix = Fraction(0)
+        result = {}
+        for ticks in positions:
+            if ticks < 0:
+                raise ValueError("Musical anchor precedes the tick origin.")
+            while end is not None and ticks > end:
+                prefix += (end - start) * rate
+                start, end, rate = next(segments)
+            samples = prefix + (ticks - start) * rate
+            if samples > 0xffffffffffffffff:
+                raise OverflowError("Musical sample position exceeds UInt64.")
+            result[ticks] = TimecodeEngine._round_ratio(samples.numerator, samples.denominator)
+        return result
+
+    def _samples_to_quarter_beats(self, samples):
+        remaining = self._musical_number(samples, "samples")
+        if remaining > 0xffffffffffffffff:
+            raise OverflowError("Musical sample position exceeds UInt64.")
+        for start, end, rate in self._tempo_segments():
+            if end is not None:
+                span = (end - start) * rate
+                if remaining > span:
+                    remaining -= span
+                    continue
+            return (start + remaining / rate) / _TICKS_PER_QUARTER
+
+    def samples_to_beats(self, samples):
+        """Relative samples from musical origin -> fractional quarter-note beats."""
+        return float(self._samples_to_quarter_beats(samples))
+
+    def _validated_meter_payload(self, *, editing=False):
+        blocks = self._musical_map_blocks(0x2719, 0x2029, 1, 1, editing=editing)
+        if not blocks:
+            return (), None, []
+        raw = bytes(blocks[0].items[0])
+        if len(raw) < 23:
+            raise ValueError("Truncated meter map.")
+        size, count = struct.unpack_from("<II", raw, 7)
+        tail = _MUSICAL_ZERO_TICKS.to_bytes(5, "little") + bytes(3)
+        if (raw[:7] != b"Meter\x02\x00" or size != 12 + 52 * count
+                or len(raw) != 23 + 52 * count or raw[-8:] != tail):
+            raise ValueError("Unsupported meter header, counters or origin.")
+        if not count:
+            return blocks, raw, [{"position_ticks": 0, "bar": 1,
+                                  "numerator": 4, "denominator": 4}]
+        rows = []
+        for i in range(count):
+            start = 15 + 36 * i
+            record = raw[start:start + 36]
+            # Long native maps can carry into the sixth byte. The shift at
+            # +8 and the independently numbered mirrors are unchanged.
+            ticks = int.from_bytes(record[:8], "little") - _MUSICAL_ZERO_TICKS
+            bar, numerator, denominator = struct.unpack_from("<III", record, 8)
+            mirror = raw[15 + 36 * count + 16 * i:31 + 36 * count + 16 * i]
+            if (record[20:] != _METER_RECORD_TAIL
+                    or mirror != struct.pack("<IIQ", bar, 1, 0)
+                    or numerator == 0 or denominator not in (2, 4, 8, 16) or bar < 1
+                    or ticks + _MUSICAL_ZERO_TICKS >= _TICK_ANCHOR_FLAG):
+                raise ValueError("Unsupported meter record or bar mirror.")
+            if editing and (denominator != 4 or ticks + _MUSICAL_ZERO_TICKS > 0xffffffffff):
+                raise NotImplementedError("Meter editing requires whole bars in the UInt40 x/4 profile.")
+            if not rows:
+                valid = ticks == 0 and bar == 1
+            else:
+                last = rows[-1]
+                span = last["numerator"] * (4 * _TICKS_PER_QUARTER // last["denominator"])
+                expected = last["position_ticks"] + (bar - last["bar"]) * span
+                # A partial bar may end at the next explicit signature, but
+                # a missing entire bar or a gap is not a shortening.
+                valid = bar > last["bar"] and expected - span < ticks <= expected
+                if valid and editing and ticks != expected:
+                    raise NotImplementedError("Meter maps with shortened bars are read-only.")
+            if not valid:
+                raise ValueError("Meter bar numbers and musical timestamps disagree.")
+            rows.append({"position_ticks": ticks, "bar": bar,
+                         "numerator": numerator, "denominator": denominator})
+        return blocks, raw, rows
+
+    def get_meter_map(self):
+        """Read meter changes including implicit 4/4 and short final bars."""
+        return self._validated_meter_payload()[2]
+
+    def set_meter_map(self, changes):
+        """Replace a verified whole-bar x/4 map; other denominators not verified.
+
+        Rows require bar/numerator/denominator; derived position_ticks may be
+        supplied only if it matches the computed musical position. Preserve
+        metronome-mode fields from the established native x/4 profile.
+        Both native copies must be present and agree before editing.
+        """
+        blocks, raw, _ = self._validated_meter_payload(editing=True)
+        if not blocks:
+            raise ValueError("The session has no meter map to replace.")
+        if self.is_bigendian or self.sample_rate not in _MUSICAL_WRITE_RATES:
+            raise NotImplementedError("Meter editing requires a 44.1 or 48 kHz little-endian profile.")
+        records, mirrors, previous = [], [], None
+        ticks = 0
+        for row in changes:
+            if (not isinstance(row, Mapping)
+                    or not {"bar", "numerator", "denominator"} <= set(row)
+                    or set(row) - {"bar", "numerator", "denominator", "position_ticks"}):
+                raise ValueError("Meter changes require bar/numerator/denominator.")
+            bar, numerator, denominator = (row[k] for k in ("bar", "numerator", "denominator"))
+            if any(isinstance(v, bool) or not isinstance(v, int)
+                   for v in (bar, numerator, denominator)):
+                raise TypeError("Meter bar, numerator and denominator must be integers.")
+            if not 1 <= bar <= 0xffffffff or not 1 <= numerator <= 0xffffffff:
+                raise ValueError("Meter bar and numerator must be positive UInt32.")
+            if denominator != 4:
+                raise NotImplementedError("Only whole-bar x/4 meter editing is verified.")
+            if previous is None:
+                if bar != 1:
+                    raise ValueError("Meter map must begin at bar 1.")
+            else:
+                if bar <= previous[0]:
+                    raise ValueError("Meter bars must strictly increase.")
+                ticks += (bar - previous[0]) * previous[1] * _TICKS_PER_QUARTER
+            if ticks > 0xffffffffff - _MUSICAL_ZERO_TICKS:
+                raise OverflowError("Meter position exceeds the UInt40 musical clock.")
+            if "position_ticks" in row and (isinstance(row["position_ticks"], bool)
+                    or not isinstance(row["position_ticks"], int) or row["position_ticks"] != ticks):
+                raise ValueError("Meter position_ticks disagrees with its bar number.")
+            records.append((_MUSICAL_ZERO_TICKS + ticks).to_bytes(5, "little") + bytes(3)
+                           + struct.pack("<III", bar, numerator, denominator) + _METER_RECORD_TAIL)
+            mirrors.append(struct.pack("<IIQ", bar, 1, 0))
+            previous = (bar, numerator)
+            if 23 + 52 * len(records) > 0xffffffff - 2:
+                raise OverflowError("Meter map exceeds PTX block size.")
+        if not records:
+            raise ValueError("Meter map cannot be empty.")
+        # An empty native map is implicit 4/4. Round-tripping the public
+        # representation must not materialize a new meter event in that case.
+        if len(raw) == 23 and len(records) == 1 and previous == (1, 4):
+            return 1
+        updated = (raw[:7] + struct.pack("<II", 12 + 52 * len(records), len(records))
+                   + b"".join(records) + b"".join(mirrors) + raw[-8:])
+        if updated != raw:
+            blocks[0].items[0], blocks[1].items[0] = bytearray(updated), bytearray(updated)
+        return len(records)
+
+    def bar_beat_to_samples(self, bar, beat=1):
+        """One-based bar/beat (fractional beat allowed) -> relative samples."""
+        if isinstance(bar, bool) or not isinstance(bar, int) or bar < 1:
+            raise ValueError("bar must be a positive integer.")
+        beat = self._quarter_beats(beat, "beat")
+        meter = self.get_meter_map()
+        if not meter:
+            raise ValueError("The session has no verified meter map.")
+        row = meter[0]
+        following = None
+        for candidate in meter:
+            if candidate["bar"] > bar:
+                following = candidate
+                break
+            row = candidate
+        if not 1 <= beat < row["numerator"] + 1:
+            raise ValueError("beat is outside the current meter.")
+        quarters = Fraction(row["position_ticks"], _TICKS_PER_QUARTER)
+        quarters += ((bar - row["bar"]) * row["numerator"] + beat - 1) * Fraction(
+            4, row["denominator"])
+        if following and quarters * _TICKS_PER_QUARTER >= following["position_ticks"]:
+            raise ValueError("beat is outside the shortened bar.")
+        return self.beats_to_samples(quarters)
+
+    def samples_to_bar_beat(self, samples):
+        """Relative samples -> one-based bar and fractional beat, not a UI string.
+
+        Whole-beat boundaries use the same integer-sample rounding as the
+        forward conversion; other positions retain a fractional beat, without
+        imposing Pro Tools' coarser displayed tick resolution.
+        """
+        quarters = self._samples_to_quarter_beats(samples)
+        numeric_samples = self._musical_number(samples, "samples")
+        meter = self.get_meter_map()
+        if not meter:
+            raise ValueError("The session has no verified meter map.")
+        row = meter[0]
+        for candidate in meter:
+            boundary = Fraction(candidate["position_ticks"], _TICKS_PER_QUARTER)
+            if boundary > quarters:
+                if numeric_samples.denominator == 1 and self.beats_to_samples(boundary) == numeric_samples:
+                    row, quarters = candidate, boundary
+                break
+            row = candidate
+        start = Fraction(row["position_ticks"], _TICKS_PER_QUARTER)
+        unit = Fraction(4, row["denominator"])
+        delta = (quarters - start) / unit
+        if numeric_samples.denominator == 1:
+            nearest = TimecodeEngine._round_ratio(delta.numerator, delta.denominator)
+            try:
+                nearest_samples = self.beats_to_samples(start + nearest * unit)
+            except OverflowError:
+                nearest_samples = None
+            if nearest_samples == numeric_samples:
+                delta = Fraction(nearest)
+        bars, remainder = divmod(delta, row["numerator"])
+        return {"bar": row["bar"] + int(bars), "beat": float(remainder + 1)}
+
+    def _decode_audio_clip_payload(self, payload, *, block_type=None):
         """Decode the name, length and source offset of one 0x2628 payload."""
         if not isinstance(payload, (bytes, bytearray)) or len(payload) < 6:
             raise ValueError("Invalid 0x2628 clip payload.")
@@ -3019,47 +5172,45 @@ class ProToolsSession:
         }
         # Native Sync Point profile: UInt24 source, UInt16 sync displacement,
         # UInt16 length. The timeline timestamp is the sync anchor, not start.
-        # Do not mask selector bits: other sync geometries remain unverified.
-        has_sync_point = width_selector == 0x22
-        if has_sync_point:
+        # The other verified sync family uses type 5, no source field,
+        # a UInt16/UInt24 displacement, a UInt24 length and a fixed suffix.
+        # Do not mask selector bits on arbitrary clips or in the writers.
+        sync_width = 0
+        if width_selector == 0x22:
             if (flags != 0x3000
                     or bytes(payload[attribute_offset + 3:attribute_offset + 5])
                     != b"\x44\x08"):
                 raise ValueError("Unsupported 0x2628 Sync Point layout.")
             width_by_selector[0x22] = 2
+            sync_width = 2
+        elif block_type == 5 and width_selector in (0x32, 0x33):
+            if flags or payload[attribute_offset + 3:attribute_offset + 5] != b"\0\0":
+                raise ValueError("Unsupported 0x2628 Sync Point layout.")
+            sync_width = width_selector & 15
+            width_by_selector[width_selector] = 3
         if width_selector not in width_by_selector:
             raise ValueError(
                 f"Unsupported 0x2628 width selector: 0x{width_selector:02x}."
             )
-        source_width_by_flags = {
-            0x0000: 0,
-            0x0001: 0,
-            # Native 100-sample head trim: virtual source offset UInt8.
-            # This reader extension does not authorize a new relink layout.
-            0x1001: 1,
-            0x2000: 2,
-            0x2001: 2,
-            0x3000: 3,
-            0x3001: 3,
-            0x4001: 4,
-        }
-        if flags not in source_width_by_flags:
+        if flags not in _AUDIO_SOURCE_FLAGS:
             raise ValueError(f"Unsupported 0x2628 clip flags: 0x{flags:04x}.")
 
-        source_width = source_width_by_flags[flags]
+        source_width = flags >> 12
         length_width = width_by_selector[width_selector]
         fields_offset = attribute_offset + 5
-        sync_width = 2 if has_sync_point else 0
         fields_end = fields_offset + source_width + sync_width + length_width
         if fields_end > len(payload):
             raise ValueError("Truncated source-offset/length clip payload.")
+        if sync_width and width_selector != 0x22:
+            if not self._has_compact_region_suffix(payload, fields_end):
+                raise ValueError("Unsupported 0x2628 Sync Point suffix.")
         source_offset = int.from_bytes(
             payload[fields_offset:fields_offset + source_width], "little"
         ) if source_width else 0
         sync_offset = int.from_bytes(
             payload[fields_offset + source_width:fields_offset + source_width + sync_width],
             "little",
-        ) if has_sync_point else 0
+        ) if sync_width else 0
         length_offset = fields_offset + source_width + sync_width
         length = int.from_bytes(
             payload[length_offset:length_offset + length_width], "little"
@@ -3071,21 +5222,47 @@ class ProToolsSession:
             "length": length,
             "src_offset": source_offset,
         }
-        if has_sync_point:
+        if sync_width:
             info["sync_offset"] = sync_offset
         return info
 
     @staticmethod
-    def _audio_placement_start(payload, clip_info):
+    def _has_compact_region_suffix(payload, offset):
+        """Type 5 compact region attributes end in a 39-byte record and opaque ID."""
+        return (len(payload) == offset + 55
+                and payload[offset:offset + 39] == (
+                    bytes.fromhex("feff00000000ffff04000400") + bytes(21)
+                    + b"\xff" * 4 + b"\0\0"))
+
+    def _timeline_anchor_samples(self, payloads):
+        """Map only tick-encoded anchors; sample anchors require no tempo map."""
+        ticks = set()
+        for payload in payloads:
+            raw = struct.unpack_from("<Q", payload, 7)[0]
+            if raw >> 62 == 1:
+                ticks.add(raw - _TICK_ANCHOR_FLAG - _MUSICAL_ZERO_TICKS)
+        return self._samples_at_ticks(ticks)
+
+    @staticmethod
+    def _event_anchor(payload, anchors=None):
+        raw = struct.unpack_from("<Q", payload, 7)[0]
+        if raw >> 62 != 1:
+            return raw
+        if anchors is None:
+            raise NotImplementedError("Editing tick-based timeline positions is not verified.")
+        return anchors[raw - _TICK_ANCHOR_FLAG - _MUSICAL_ZERO_TICKS]
+
+    @classmethod
+    def _audio_placement_start(cls, payload, clip_info, anchors=None):
         """Resolve the audible start without changing the raw sync anchor."""
-        anchor = struct.unpack_from("<Q", payload, 7)[0]
+        anchor = cls._event_anchor(payload, anchors)
         start = anchor - clip_info.get("sync_offset", 0)
         if start < 0:
             raise ValueError("Audio Sync Point placement starts before sample zero.")
         return start
 
-    def _decode_clip_group_payload(self, payload):
-        """Decode the verified 0x5000 Clip Group 0x2628 layout."""
+    def _decode_clip_group_payload(self, payload, *, block_type=None):
+        """Decode a full group or a verified sample-based split (read only)."""
         if not isinstance(payload, (bytes, bytearray)) or len(payload) < 6:
             raise ValueError("Invalid Clip Group 0x2628 payload.")
         name_length = struct.unpack_from("<I", payload, 0)[0]
@@ -3102,7 +5279,18 @@ class ProToolsSession:
             raise ValueError("Invalid UTF-8 Clip Group name.") from exc
 
         flags = struct.unpack_from("<H", payload, attribute_offset)[0]
-        if flags != 0x5000:
+        source_offset = 0
+        if flags == 0x5001:
+            raw = payload[attribute_offset:]
+            if (block_type != 4 or len(raw) != 45 or raw[2:5] != b"\x30\x44\x08"
+                    or raw[13:17] != raw[17:21]
+                    or raw[21:41] != b"\xff" * 8 + bytes.fromhex("feff00000000ffff04000400")
+                    or not int.from_bytes(raw[41:45], "little")):
+                raise ValueError("Unsupported split Clip Group layout.")
+            source_offset = int.from_bytes(raw[5:10], "little") - _MUSICAL_ZERO_TICKS
+            if source_offset < 0:
+                raise ValueError("Invalid split Clip Group source offset.")
+        elif flags != 0x5000:
             raise ValueError(f"Unsupported Clip Group flags: 0x{flags:04x}.")
 
         width_by_selector = {0x10: 1, 0x20: 2, 0x30: 3, 0x40: 4}
@@ -3123,7 +5311,143 @@ class ProToolsSession:
         length = int.from_bytes(
             payload[length_offset:length_offset + length_width], "little"
         )
-        return {"name": name, "flags": flags, "length": length, "src_offset": 0}
+        return {"name": name, "flags": flags, "length": length, "src_offset": source_offset}
+
+    @staticmethod
+    def _reject_split_group_edit(payload, name_length):
+        if payload[4 + name_length:6 + name_length] == b"\x01\x50":
+            raise NotImplementedError("Split Clip Groups are supported for reading only.")
+
+    @staticmethod
+    def _media_graph(block):
+        """Decode a counted filesystem graph. Node numbers need not be in path order."""
+        if (block.block_type != 1 or len(block.items) != 1
+                or not isinstance(block.items[0], (bytes, bytearray)) or len(block.items[0]) < 4):
+            raise ValueError("Invalid 0x103a media path graph.")
+        data = block.items[0]
+        count, = struct.unpack_from("<I", data)
+        nodes = []
+        pos = 4
+        for _ in range(count):
+            if pos + 13 > len(data):
+                raise ValueError("Truncated 0x103a media path node.")
+            kind, parent, size = struct.unpack_from("<BII", data, pos)
+            end = pos + 9 + size
+            if (kind not in (0, 1, 2) or not size or end + 4 > len(data)
+                    or (parent == 0xffffffff) != (kind == 0)):
+                raise ValueError("Unsupported 0x103a media path node.")
+            name = data[pos+9:end].decode("utf-8")
+            if "\0" in name:
+                raise ValueError("Invalid media path component.")
+            nodes.append((kind, parent, name))
+            pos = end + 4  # opaque volume identity, folder properties or media type
+        if pos != len(data):
+            raise ValueError("Inconsistent 0x103a media path count.")
+        # Validate even disconnected branches. Never open the paths or follow
+        # an alias on the workstation running this script.
+        complete = set()
+        for idx in range(count):
+            branch = set()
+            while idx not in complete:
+                if idx in branch:
+                    raise ValueError("Cycle in 0x103a media path graph.")
+                branch.add(idx)
+                kind, parent, _ = nodes[idx]
+                if kind == 0:
+                    break
+                if parent >= count or nodes[parent][0] == 2:
+                    raise ValueError("Invalid 0x103a media path parent.")
+                idx = parent
+            complete.update(branch)
+        return nodes
+
+    def _catalog_media_paths(self, kind):
+        """Return one (filename, volume-to-leaf components) per media entry."""
+        roots = self._root_blocks(kind)
+        if not roots:
+            return []
+        if len(roots) != 1:
+            raise ValueError("Ambiguous media path catalog.")
+        catalog = roots[0]
+        if (not catalog.items or not isinstance(catalog.items[0], (bytes, bytearray))
+                or len(catalog.items[0]) != 4):
+            raise ValueError("Invalid media path catalog count.")
+        count, = struct.unpack("<I", catalog.items[0])
+        entries = [item for item in catalog.items
+                   if isinstance(item, PTBlock) and item.content_type == kind - 1]
+        if len(entries) != count:
+            raise ValueError("Inconsistent media path catalog count.")
+        if not entries:
+            return []
+        # Some native catalogs have a second graph *after* the entries.
+        # Only the unique preceding graph owns these media indices.
+        prefix = catalog.items[:catalog.items.index(entries[0])]
+        graphs = [item for item in prefix
+                  if isinstance(item, PTBlock) and item.content_type == 0x103a]
+        if len(graphs) != 1:
+            raise ValueError("Missing or ambiguous primary media path graph.")
+        nodes = self._media_graph(graphs[0])
+        if sum(tag == 2 for tag, _, _ in nodes) != count:
+            raise ValueError("Inconsistent 0x103a media file count.")
+        result = []
+        seen = set()
+        for entry in entries:
+            if (not entry.items or not isinstance(entry.items[0], (bytes, bytearray))
+                    or len(entry.items[0]) != 4):
+                raise ValueError("Invalid media path index.")
+            idx, = struct.unpack("<I", entry.items[0])
+            if idx in seen or idx >= len(nodes) or nodes[idx][0] != 2:
+                raise ValueError("Ambiguous or unknown media path index.")
+            seen.add(idx)
+            parts = []
+            while idx != 0xffffffff:
+                _, idx, name = nodes[idx]
+                parts.append(name)
+            result.append((parts[0], list(reversed(parts))))
+        return result
+
+    def get_referenced_volumes(self):
+        """List stored disk references without requiring mounted media.
+
+        Return sorted names, preferring a corroborated /Volumes/name alias.
+        This is an inventory of references, not a report of missing disks.
+        """
+        volumes = set()
+        for kind in (0x1004, 0x1006):
+            for catalog in self._root_blocks(kind):
+                for graph in catalog.items:
+                    if isinstance(graph, PTBlock) and graph.content_type == 0x103a:
+                        volumes.update(name for tag, _, name in self._media_graph(graph)
+                                       if tag == 0)
+        aliases = set()
+        for root in self._root_blocks(0x0f3d):
+            if (root.block_type != 1 or not root.items
+                    or not isinstance(root.items[0], (bytes, bytearray))
+                    or len(root.items[0]) != 4
+                    or struct.unpack("<I", root.items[0])[0] != len(root.items) - 1):
+                raise ValueError("Invalid volume reference count.")
+            for entry in root.items[1:]:
+                if (not isinstance(entry, PTBlock) or entry.content_type != 0x0f3c
+                        or entry.block_type != 1 or len(entry.items) != 1
+                        or not isinstance(entry.items[0], (bytes, bytearray))
+                        or len(entry.items[0]) < 12):
+                    raise ValueError("Invalid volume reference.")
+                raw = entry.items[0]
+                size, = struct.unpack_from("<I", raw)
+                pos = 12 + size
+                if (not size or pos > len(raw)
+                        or struct.unpack_from("<I", raw, pos-4)[0] != len(raw) - pos):
+                    raise ValueError("Invalid volume reference length.")
+                name = raw[4:4+size].decode("utf-8")
+                path = raw[pos:].decode("utf-8")
+                if "\0" in name or "\0" in path:
+                    raise ValueError("Invalid volume name or path.")
+                if path.startswith("/Volumes/"):
+                    if path.rstrip("/") != "/Volumes/" + name:
+                        raise ValueError("Volume name and mount path disagree.")
+                    aliases.add(name)
+                volumes.add(name)
+        return sorted((volumes - aliases) | {"/Volumes/" + name for name in aliases})
 
     def _physical_audio_filenames(self):
         """Return deterministic disk and 0x1004 filename candidates."""
@@ -3390,17 +5714,7 @@ class ProToolsSession:
                     f"actual={len(definitions)}."
                 )
             for definition in definitions:
-                payload_blocks = [
-                    item for item in definition.items
-                    if isinstance(item, PTBlock) and item.content_type == 0x2628
-                ]
-                if (
-                    len(payload_blocks) != 1
-                    or not payload_blocks[0].items
-                    or not isinstance(payload_blocks[0].items[0], (bytes, bytearray))
-                ):
-                    raise ValueError("Invalid 0x2629 clip definition.")
-                info = self._decode_audio_clip_payload(payload_blocks[0].items[0])
+                info = self._decode_audio_definition(definition)
                 clips.append({
                     "name": info["name"],
                     "type": "parent" if not info["flags"] & 0x0001 else "virtual",
@@ -3440,12 +5754,14 @@ class ProToolsSession:
                     or not isinstance(payload_blocks[0].items[0], (bytes, bytearray))
                 ):
                     raise ValueError("Invalid 0x262b Clip Group definition.")
-                info = self._decode_clip_group_payload(payload_blocks[0].items[0])
+                info = self._decode_clip_group_payload(
+                    payload_blocks[0].items[0], block_type=payload_blocks[0].block_type
+                )
                 clips.append({
                     "name": info["name"],
                     "type": "group",
                     "length": engine.samples_to_timecode(info["length"]),
-                    "src_offset": engine.samples_to_timecode(0),
+                    "src_offset": engine.samples_to_timecode(info["src_offset"]),
                 })
         return clips
 
@@ -3492,60 +5808,90 @@ class ProToolsSession:
             ):
                 raise ValueError("Invalid 0x262b Clip Group definition.")
             groups_by_id[group_id] = self._decode_clip_group_payload(
-                payload_blocks[0].items[0]
+                payload_blocks[0].items[0], block_type=payload_blocks[0].block_type
             )
 
         engine = TimecodeEngine(self.sample_rate, self.frame_rate_enum)
         placements = []
-        for _, track_name, events in self._validated_main_playlists(allow_anonymous=True):
-            for event in events:
-                payload_blocks = [
-                    child for child in event.items
-                    if isinstance(child, PTBlock) and child.content_type == 0x104f
-                ]
-                if len(payload_blocks) != 1:
-                    raise ValueError("Invalid 0x1050 event structure.")
-                payload_block = payload_blocks[0]
-                if (
-                    not payload_block.items
-                    or not isinstance(payload_block.items[0], (bytes, bytearray))
-                    or len(payload_block.items[0]) < 16
-                ):
-                    raise ValueError("Invalid 0x104f event payload.")
-                payload = payload_block.items[0]
-                if payload[15] != 0x03:
-                    continue
-                if self._audio_timeline_event_kind(event, payload) != "clip_group":
-                    continue
-
-                group_id = struct.unpack_from("<I", payload, 2)[0]
-                if group_id not in groups_by_id:
-                    raise ValueError(
-                        "Timeline Clip Group macro references an unknown group ID."
-                    )
-                group = groups_by_id[group_id]
-                start_samples = struct.unpack_from("<Q", payload, 7)[0]
-                length_samples = group["length"]
-                end_samples = start_samples + length_samples
-                if end_samples > 0xFFFFFFFFFFFFFFFF:
-                    raise OverflowError("Clip Group placement end exceeds UInt64.")
-                placements.append({
-                    "group_id": group_id,
-                    "group_name": group["name"],
-                    "track": track_name,
-                    "start_samples": start_samples,
-                    "length_samples": length_samples,
-                    "end_samples": end_samples,
-                    "start_timecode": engine.samples_to_timecode(start_samples),
-                    "length_timecode": engine.samples_to_timecode(length_samples),
-                    "end_timecode": engine.samples_to_timecode(end_samples),
-                })
+        playlists = self._validated_main_playlists(allow_anonymous=True)
+        names = {id(pl): name for pl, name, _ in playlists}
+        macros = [(pl, payload)
+                  for pl, event, _, payload in self._timeline_events_from_playlists(playlists)
+                  if self._audio_timeline_event_kind(event, payload, reading=True) == "clip_group"]
+        anchors = self._timeline_anchor_samples(payload for _, payload in macros)
+        for playlist, payload in macros:
+            group_id = struct.unpack_from("<I", payload, 2)[0]
+            if group_id not in groups_by_id:
+                raise ValueError("Timeline Clip Group macro references an unknown group ID.")
+            group = groups_by_id[group_id]
+            start_samples = self._event_anchor(payload, anchors)
+            length_samples = group["length"]
+            end_samples = start_samples + length_samples
+            if end_samples > 0xFFFFFFFFFFFFFFFF:
+                raise OverflowError("Clip Group placement end exceeds UInt64.")
+            placements.append({
+                "group_id": group_id,
+                "group_name": group["name"],
+                "track": names[id(playlist)],
+                "start_samples": start_samples,
+                "length_samples": length_samples,
+                "end_samples": end_samples,
+                "start_timecode": engine.samples_to_timecode(start_samples),
+                "length_timecode": engine.samples_to_timecode(length_samples),
+                "end_timecode": engine.samples_to_timecode(end_samples),
+            })
 
         placements.sort(key=lambda item: (item["start_samples"], item["track"]))
         return placements
 
-    def get_timeline_clips(self, include_fades=True):
-        """Return validated timeline events, optionally limiting the result to audio."""
+    def _decode_audio_definition(self, definition):
+        blocks = [item for item in definition.items
+                  if isinstance(item, PTBlock) and item.content_type == 0x2628]
+        if (len(blocks) != 1 or not blocks[0].items
+                or not isinstance(blocks[0].items[0], (bytes, bytearray))):
+            raise ValueError("Invalid 0x2629 clip definition.")
+        return self._decode_audio_clip_payload(
+            blocks[0].items[0], block_type=blocks[0].block_type
+        )
+
+    def _audio_placements(self, events, clip_dict, *, anchors=None):
+        """Resolve audible edges consistently for timeline reading and fades."""
+        for playlist, event, block, payload in events:
+            if self._audio_timeline_event_kind(event, payload, reading=anchors is not None) != "audio":
+                continue
+            clip_id = struct.unpack_from("<I", payload, 2)[0]
+            if clip_id not in clip_dict:
+                # Imported sessions may retain unused out-of-range events.
+                # They have no audible placement; preserve the original bytes.
+                continue
+            info = clip_dict[clip_id]
+            start = self._audio_placement_start(payload, info, anchors)
+            yield {"playlist": playlist, "event": event, "block": block,
+                   "clip_id": clip_id, "clip_info": info,
+                   "start": start, "end": start + info["length"]}
+
+    def _unique_fade_edge(self, playlist, events, clip_id, edge, anchor):
+        """Require the same unique audio association as get_timeline_clips()."""
+        definitions = [d for d in self._root_blocks(0x262a)[0].items
+                       if isinstance(d, PTBlock) and d.content_type == 0x2629]
+        local = [entry for entry in events if entry[0] is playlist]
+        ids = {struct.unpack_from("<I", p, 2)[0] for _, ev, _, p in local
+               if self._audio_timeline_event_kind(ev, p) == "audio"}
+        clips = {i: self._decode_audio_definition(definitions[i])
+                 for i in ids if i < len(definitions)}
+        matches = [p for p in self._audio_placements(local, clips) if p[edge] == anchor]
+        if len(matches) != 1 or matches[0]["clip_id"] != clip_id:
+            raise ValueError(f"Fade anchor must match a unique audio clip {edge}.")
+        return matches[0]
+
+    def get_timeline_clips(self, include_fades=True, *, include_paths=False):
+        """Read audio placements and optionally fades and stored media paths.
+
+        include_paths adds physical_path (volume/folders/filename or None).
+        It never promotes a guessed filename to a known physical path.
+        """
+        if not isinstance(include_paths, bool):
+            raise TypeError("include_paths must be a boolean.")
         if not isinstance(include_fades, bool):
             raise TypeError("include_fades must be a boolean.")
         clip_lists = self._root_blocks(0x262a)
@@ -3572,25 +5918,14 @@ class ProToolsSession:
                 f"actual={len(definitions)}."
             )
 
-        clip_dict = {}
-        definition_by_clip = {}
-        for clip_id, definition in enumerate(definitions):
-            payload_blocks = [
-                item for item in definition.items
-                if isinstance(item, PTBlock) and item.content_type == 0x2628
-            ]
-            if (
-                len(payload_blocks) != 1
-                or not payload_blocks[0].items
-                or not isinstance(payload_blocks[0].items[0], (bytes, bytearray))
-            ):
-                raise ValueError("Invalid 0x2629 clip definition.")
-            clip_dict[clip_id] = self._decode_audio_clip_payload(
-                payload_blocks[0].items[0]
-            )
-            definition_by_clip[clip_id] = definition
+        clip_dict = {i: self._decode_audio_definition(d) for i, d in enumerate(definitions)}
 
-        events = self._validated_main_timeline_events(allow_anonymous=True)
+        playlists = self._validated_main_playlists(allow_anonymous=True)
+        # A score with an explicit zero-channel map has a valid, empty
+        # timeline. Keep a missing map distinct from this native case.
+        if not playlists and not self._root_blocks(0x1054):
+            raise ValueError("No main track map (0x1054) found.")
+        events = self._timeline_events_from_playlists(playlists)
         if include_fades:
             _, _, fade_bindings = self._validated_fade_geometry_bindings(
                 events, allow_unused=True
@@ -3601,6 +5936,8 @@ class ProToolsSession:
             }
         else:
             geometry_by_event = {}
+        if not events:
+            return []
         disk_files, metadata_files = self._physical_audio_filenames()
         try:
             _, _, _, ordered_physical_names, _ = (
@@ -3608,12 +5945,19 @@ class ProToolsSession:
             )
         except ValueError:
             ordered_physical_names = []
+        try:
+            paths = self._catalog_media_paths(0x1004) if include_paths or not ordered_physical_names else []
+        except ValueError:
+            if include_paths:
+                raise
+            paths = []
         physical_by_clip = {}
+        stored_paths = {}
         for clip_id, info in clip_dict.items():
             exact_name = None
             try:
                 _, (_, _, media_record) = self._validated_2629_fixed_records(
-                    definition_by_clip[clip_id]
+                    definitions[clip_id]
                 )
             except ValueError:
                 media_record = None
@@ -3621,60 +5965,35 @@ class ProToolsSession:
                 media_index = struct.unpack_from("<I", media_record, 96)[0]
                 if media_index < len(ordered_physical_names):
                     exact_name = ordered_physical_names[media_index]
+                if media_index < len(paths):
+                    filename, parts = paths[media_index]
+                    if exact_name is not None and exact_name != filename:
+                        raise ValueError("Physical filename and media path disagree.")
+                    exact_name = filename
+                    stored_paths[clip_id] = "/".join(parts)
             physical_by_clip[clip_id] = exact_name or self._match_physical_filename(
                 info["name"], disk_files, metadata_files
             )
 
-        track_names = {
-            id(playlist): name
-            for playlist, name, _ in self._validated_main_playlists(allow_anonymous=True)
-        }
-        audio_placements = []
-        for playlist, event, _, payload in events:
-            if self._audio_timeline_event_kind(event, payload) != "audio":
-                continue
-            clip_id = struct.unpack_from("<I", payload, 2)[0]
-            if clip_id not in clip_dict:
-                # Premiere can retain an audio-shaped trailing event whose
-                # clip-list ID no longer exists.  It is not an editable audio
-                # placement, but the original PTX remains valid in Pro Tools.
-                # Keep the reader observational: ignore it here and preserve
-                # its raw event unchanged for a later no-op save.
-                continue
-            start = self._audio_placement_start(payload, clip_dict[clip_id])
-            audio_placements.append({
-                "playlist": playlist,
-                "event": event,
-                "clip_id": clip_id,
-                "clip_info": clip_dict[clip_id],
-                "start": start,
-                "end": start + clip_dict[clip_id]["length"],
-            })
-
+        track_names = {id(playlist): name for playlist, name, _ in playlists}
+        anchors = self._timeline_anchor_samples(
+            payload for _, event, _, payload in events
+            if id(event) in geometry_by_event or
+            (struct.unpack_from("<I", payload, 2)[0] in clip_dict and
+             self._audio_timeline_event_kind(event, payload, reading=True) == "audio")
+        )
+        audio_placements = list(self._audio_placements(events, clip_dict, anchors=anchors))
         audio_by_event = {
             id(placement["event"]): placement for placement in audio_placements
         }
         timeline = []
         for playlist, event, _, payload in events:
-            event_type = payload[15]
-            if event_type not in (0x01, 0x03):
+            # Both dictionaries are keyed by event identity, never by the
+            # potentially colliding audio, group or fade ordinal.
+            is_fade = id(event) in geometry_by_event
+            if not is_fade and id(event) not in audio_by_event:
                 continue
-            if event_type == 0x01 and not include_fades:
-                continue
-            # Clip Group macro IDs occupy an independent namespace and can
-            # numerically collide with ordinary 0x262a IDs. They are not audio
-            # clip events and must not be mislabeled as the colliding clip.
-            if (
-                event_type == 0x03
-                and self._audio_timeline_event_kind(event, payload) == "clip_group"
-            ):
-                continue
-            if event_type == 0x03 and id(event) not in audio_by_event:
-                # See the dangling-ID handling in the first event pass above.
-                continue
-            anchor_timestamp = struct.unpack_from("<Q", payload, 7)[0]
-
-            if event_type == 0x03:
+            if not is_fade:
                 placement = audio_by_event[id(event)]
                 clip_id = placement["clip_id"]
                 clip_info = placement["clip_info"]
@@ -3682,6 +6001,7 @@ class ProToolsSession:
                 length_samples = clip_info["length"]
                 muted = payload[0] == 0x01
             else:
+                anchor_timestamp = self._event_anchor(payload, anchors)
                 geometry = geometry_by_event[id(event)]
                 if (
                     not geometry.items
@@ -3690,8 +6010,8 @@ class ProToolsSession:
                     raise ValueError("Invalid 0x262f fade geometry payload.")
                 geometry_payload = geometry.items[0]
                 geometry_length = len(geometry_payload)
-                if geometry_length == 22:
-                    length_samples = struct.unpack_from("<H", geometry_payload, 8)[0]
+                if geometry_length in (22, 23):
+                    length_samples = self._decode_fade_in_length(geometry_payload)
                     start_samples = anchor_timestamp
                     candidates = [
                         placement for placement in audio_placements
@@ -3708,15 +6028,17 @@ class ProToolsSession:
                         if placement["playlist"] is playlist
                         and placement["end"] == anchor_timestamp
                     ]
-                elif geometry_length in (32, 34):
+                elif geometry_length in (32, 33, 34, 36):
                     if geometry_length == 32:
                         pre_roll = 0
                         length_samples = self._decode_compact_post_crossfade_length(
                             geometry_payload
                         )
-                    else:
+                    elif geometry_length == 34:
                         pre_roll = struct.unpack_from("<H", geometry_payload, 8)[0]
                         length_samples = struct.unpack_from("<H", geometry_payload, 10)[0]
+                    else:
+                        pre_roll, length_samples = self._decode_variable_crossfade(geometry_payload)
                     if pre_roll > anchor_timestamp:
                         raise ValueError("Crossfade starts before sample zero.")
                     start_samples = anchor_timestamp - pre_roll
@@ -3756,8 +6078,10 @@ class ProToolsSession:
                 "src_offset_samples": clip_info["src_offset"],
                 "physical_filename": physical_by_clip[clip_id],
                 "muted": muted,
-                "is_fade": event_type == 0x01,
+                "is_fade": is_fade,
             })
+            if include_paths:
+                timeline[-1]["physical_path"] = stored_paths.get(clip_id)
 
         timeline.sort(key=lambda item: (item["start_samples"], item["track"]))
         return timeline
@@ -3836,7 +6160,7 @@ class ProToolsSession:
                 'block': b104f,
                 'payload': payload,
                 'clip_id': struct.unpack_from("<I", payload, 2)[0],
-                'timestamp': struct.unpack_from("<Q", payload, 7)[0],
+                'timestamp': self._event_anchor(payload),
                 'event_type': payload[15],
                 'tail': raw_tail,
             }
@@ -3874,6 +6198,7 @@ class ProToolsSession:
             name_length = struct.unpack_from("<I", payload, 0)[0]
             if 4 + name_length > len(payload):
                 raise ValueError("Invalid 0x262b group name length.")
+            self._reject_split_group_edit(payload, name_length)
             name = payload[4:4 + name_length].decode('utf-8', 'strict').rstrip('\x00')
             if name == group_name:
                 group_block = candidate
@@ -4052,7 +6377,36 @@ class ProToolsSession:
         return 1
 
 
-    def _parse_block(self, pos, max_limit, depth=0):
+    def _point_marker_boundaries(self, start, end):
+        """Keep name, timestamps, property counts, comments and UUID out of TLV scans."""
+        data = self.data
+        if end - start < 26:
+            return 0, None
+        prefix = 26 + u_endian_read4(data, start + 6, self.is_bigendian)
+        middle = start + prefix
+        if middle > end:
+            return 0, None
+        if middle + 54 > end:
+            return prefix, None
+        count = u_endian_read4(data, middle + 50, self.is_bigendian)
+        vector = middle + 54 + count
+        if not count or vector + 4 > end:
+            return prefix, None
+        slot = vector + 4 + u_endian_read4(data, vector, self.is_bigendian)
+        if slot + 4 > end:
+            return prefix, None
+        length = u_endian_read4(data, slot, self.is_bigendian)
+        first = slot + 50 + length
+        secondary = first + 17 * count
+        second = secondary + 51 + length
+        if (second + 9 > end or u_endian_read4(data, first - 4, self.is_bigendian) != count
+                or any(data[pos:pos + 9] != bytes.fromhex("5a03000a0000000625")
+                       for pos in range(first, secondary, 17))
+                or data[second:second+9] != bytes.fromhex("5a0100090000002648")):
+            return prefix, None
+        return first - start, (secondary, second)
+
+    def _parse_block(self, pos, max_limit, depth=0, parent_type=None):
         if depth > MAX_PTX_BLOCK_DEPTH:
             raise ValueError(
                 f"PTX block nesting exceeds {MAX_PTX_BLOCK_DEPTH} levels."
@@ -4100,22 +6454,103 @@ class ProToolsSession:
         # types whose nesting is not fully reverse-engineered yet.
         allow_children = content_type not in FLAT_PTX_CONTENT_TYPES
 
-        prefix_end = min(
-            payload_end,
-            payload_start + RAW_PREFIX_PTX_CONTENT_TYPES.get(content_type, 0),
-        )
+        prefix = RAW_PREFIX_PTX_CONTENT_TYPES.get(content_type, 0)
+        # The opaque plug-in state and curve records can contain convincing
+        # PTBlock headers. Scope these rules to their known owners.
+        if (parent_type, content_type, block_type) in (
+                (0x1018, 0x1017, 9), (0x2613, 0x1038, 2), (0x260f, 0x260b, 1),
+                (0x1004, 0x103a, 1), (0x1006, 0x103a, 1), (0x0f3d, 0x0f3c, 1),
+                (0x260d, 0x260e, 7), (0x260d, 0x260e, 8), (0x260d, 0x260e, 9),
+                (0x260d, 0x260a, 1), (0x260c, 0x260a, 1),
+                (0x260d, 0x1029, 13), (0x260d, 0x1029, 14), (0x2107, 0x210b, 1)):
+            allow_children = False
+        if content_type == 0x2107 and block_type == 5:
+            prefix = 13
+        if (parent_type == 0x2603 and content_type == 0x2602 and block_type in (10, 12, 14)
+                and payload_start + 6 <= payload_end and self.data[payload_start] == 2):
+            name_end = payload_start + 6 + u_endian_read4(self.data, payload_start + 2, self.is_bigendian)
+            if name_end + 4 <= payload_end:
+                width = u_endian_read4(self.data, name_end, self.is_bigendian)
+                child_at = name_end + 40 + 2*width
+                if (child_at + 9 <= payload_end and self.data[child_at] == ZMARK
+                        and self.data[child_at + 7:child_at + 9] == b"\x01\x26"):
+                    prefix = child_at - payload_start
+        if content_type == 0x2614 and block_type == 1 and parent_type in (0x2616, 0x2618):
+            prefix = 4
+        if (content_type == 0x2619 and block_type == 9 and parent_type == 0x102d
+                and payload_start + 4 <= payload_end):
+            # The legacy name is followed by 80 bytes of attributes which
+            # include two copies of the track identity, then a real 4301.
+            name_size = u_endian_read4(self.data, payload_start, self.is_bigendian)
+            first_child = payload_start + 4 + name_size + 80
+            if (first_child + 9 <= payload_end and self.data[first_child] == ZMARK
+                    and self.data[first_child + 7:first_child + 9] == b"\x01\x43"):
+                prefix = first_child - payload_start
+        marker_raw = None
+        if content_type == 0x2030 and block_type == 5 and payload_start + 13 <= payload_end:
+            if self.data[payload_start + 4] == ZMARK and self.data[payload_start + 11:payload_start + 13] == b"\x77\x20":
+                prefix = 4
+        if parent_type == 0x2030 and content_type == 0x2077 and block_type == 0x12:
+            prefix, marker_raw = self._point_marker_boundaries(payload_start, payload_end)
+        if (payload_start + 4 <= payload_end
+                and ((content_type == 0x1052 and block_type == 3)
+                     or (content_type == 0x1053 and block_type == 1)
+                     or (content_type == 0x1057 and block_type in (3, 4)))):
+            # The playlist name and event count precede its first real child.
+            name_size = u_endian_read4(self.data, payload_start, self.is_bigendian)
+            if payload_start + name_size + 8 <= payload_end:
+                prefix = name_size + 8
+        if content_type == 0x2628 and parent_type == 0x2633 and block_type in (2, 5):
+            allow_children = False
+        if content_type == 0x2628 and parent_type == 0x2629 and block_type == 2:
+            # Earlier Audio attributes also contain a raw name and identity.
+            allow_children = False
+        if content_type == 0x2628 and block_type in (4, 5):
+            if parent_type in (0x2629, 0x262d):
+                # Audio attributes are a byte record, unlike a group definition
+                # (same content type!) with a real nested 0x2523.
+                allow_children = False
+            elif parent_type == 0x262b and payload_start + 4 <= payload_end:
+                n = u_endian_read4(self.data, payload_start, self.is_bigendian)
+                a = payload_start + 4 + n
+                if a + 10 <= payload_end and self.data[a:a + 2] in (b"\x00\x50", b"\x01\x50"):
+                    selector = self.data[a + 2]
+                    if selector in (0x10, 0x20, 0x30, 0x40):
+                        prefix = 4 + n + 10 + (selector >> 4) + 8
+        if ((parent_type, content_type, block_type) in
+                ((0x2424, 0x2423, 4), (0x2426, 0x2425, 2))):
+            allow_children = False
+        if not allow_children:
+            if i < payload_end:
+                block.items.append(bytearray(self.data[i:payload_end]))
+            return block, 7 + block_size
+        prefix_end = min(payload_end, payload_start + prefix)
         current_bytes.extend(self.data[i:prefix_end])
         i = prefix_end
 
         while i < payload_end:
-            if allow_children and self.data[i] == ZMARK:
-                child, jump = self._parse_block(i, payload_end, depth + 1)
+            if self.data[i] == ZMARK:
+                child, jump = self._parse_block(i, payload_end, depth + 1, content_type)
                 if child:
                     if current_bytes:
                         block.items.append(current_bytes)
                         current_bytes = bytearray()
                     block.items.append(child)
                     i += jump
+                    if marker_raw is not None and i == marker_raw[0]:
+                        current_bytes.extend(self.data[i:marker_raw[1]])
+                        i = marker_raw[1]
+                    # Fixed raw suffixes can start with a time or ID whose
+                    # low byte is 0x5a. Keep the actual child and no phantom.
+                    if ((content_type == 0x2523 and block_type == 9 and child.content_type == 0x2526
+                         and child.block_type == 2 and payload_end - i == 65)
+                            or (content_type == 0x2619 and block_type == 9
+                                and child.content_type == 0x4301 and child.block_type == 1
+                                and payload_end - i == 18)
+                            or (content_type == 0x262b and block_type == 1
+                                and child.content_type == 0x2628 and payload_end - i == 9)):
+                        current_bytes.extend(self.data[i:payload_end])
+                        break
                     continue
             current_bytes.append(self.data[i])
             i += 1
@@ -4125,14 +6560,17 @@ class ProToolsSession:
 
         return block, 7 + block_size
 
-    def add_marker(self, name, tc_samples, index=None, comment=None):
-        """Add a legacy point marker, optionally with two native comment copies.
+    def add_marker(self, name, tc_samples, index=None, comment=None, *, profile=None):
+        """Create a point with mirrored comment fields, never a range.
 
-        ``None`` and an empty comment retain the historical empty-comment
-        shape. This never edits an existing marker or upgrades its profile.
+        An empty ruler defaults to the legacy one-property point. Select
+        profile="modern" explicitly for two properties. Subsequent points
+        follow an existing, corroborated modern ruler. No implicit upgrade.
         """
-        from binascii import unhexlify
         import uuid
+
+        if profile not in (None, "legacy", "modern"):
+            raise ValueError("Marker profile must be 'legacy' or 'modern'.")
 
         if not self._validated_main_playlists():
             raise ValueError("Cannot add a marker to a session without an audio track.")
@@ -4155,8 +6593,8 @@ class ProToolsSession:
             raise ValueError("Marker comment is too long for the PTX format.")
         if isinstance(tc_samples, bool) or not isinstance(tc_samples, int):
             raise TypeError("Marker timestamp must be an integer sample position.")
-        if tc_samples < 0 or tc_samples > 0x7FFFFFFFFFFFFFFF:
-            raise ValueError("Marker timestamp is outside the signed 64-bit range.")
+        if tc_samples < 0 or tc_samples >= _TICK_ANCHOR_FLAG:
+            raise ValueError("Marker timestamp is outside the unflagged sample range.")
 
         marker_containers = []
         for item in self._root_blocks(0x2030):
@@ -4168,7 +6606,19 @@ class ProToolsSession:
         if len(marker_containers) != 1:
             raise ValueError("Multiple root 0x2030 marker rulers found.")
 
-        container, (marker_count, _) = marker_containers[0]
+        container, (marker_count, points) = marker_containers[0]
+        has_double = any(
+            sum(isinstance(item, PTBlock) and item.content_type == 0x2506
+                for item in point.items) == 2 for point in points
+        )
+        if profile == "modern" or has_double or any(len(point.items) == 8 for point in points):
+            if container.block_type != 5 or profile == "legacy":
+                raise ValueError("Incompatible marker ruler or marker profile.")
+            for point in points:
+                if len(point.items) != 8:
+                    raise ValueError("Cannot mix property profiles in a marker ruler.")
+                self._validated_deletable_point_marker(point)
+            profile = "modern"
         existing = self.get_markers()
         existing_indices = {marker['index'] for marker in existing}
         if index is None:
@@ -4187,58 +6637,34 @@ class ProToolsSession:
         if len(new_name_bytes) > 0xFFFFFFFF:
             raise ValueError("Marker name is too long for the PTX format.")
 
-        template_bytes = unhexlify("5a05003c0100003020010000005a12002701000077200100030900000c0000004d41524b45525f414c504841a059650a00000000a059650a00000000000000000000f0bfffffffffffffffffffffffffffbfffffffffffffffbf00000000000000400000000000000040ffffffff01000000000100000000000000000000000000000000ffffffff000000000000000000000000ffffffff0000000000000000000000001500010000005a03000a0000000625ffffffff00000000000000000000000000000000000000000000000000ffffb2056497c372490ba13368d4d04e64cfffffffffffffffffffffffff5a010009000000264801003f009a00ff5a0100090000002648000000000000005a01001e000000274800000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")
+        def leaf(kind, content, payload):
+            block = PTBlock(kind, content)
+            block.items = [bytearray(payload)]
+            return block
 
-        temp_sess = ProToolsSession.__new__(ProToolsSession)
-        temp_sess.data = template_bytes
-        temp_sess.is_bigendian = False
-        block, _ = temp_sess._parse_block(0, len(template_bytes))
-        if (
-            block is None
-            or block.content_type != 0x2030
-            or len(block.items) < 2
-            or not isinstance(block.items[1], PTBlock)
-            or block.items[1].content_type != 0x2077
-        ):
-            raise ValueError("Invalid built-in marker template.")
-
-        marker_02077 = block.items[1]
-        new_len = len(new_name_bytes)
-
-        header = bytearray(struct.pack("<H", index))
-        header.extend([0x03, 0x09, 0x00, 0x00])
-        header.extend(struct.pack("<I", new_len))
-        header.extend(new_name_bytes)
-        header.extend(struct.pack("<q", tc_samples))
-        header.extend(struct.pack("<q", tc_samples))
-
-        rest = unhexlify("000000000000f0bfffffffffffffffffffffffffffbfffffffffffffffbf00000000000000400000000000000040ffffffff01000000000100000000000000000000000000000000ffffffff000000000000000000000000ffffffff000000000000000000000000150001000000")
-        header.extend(rest)
-        marker_02077.items[0] = header
-
-        # Bytes 23..38 of the secondary payload are an RFC 4122 UUID. The
-        # preceding 00 FF FF bytes and the trailing FF bytes are structural.
-        if (
-            len(marker_02077.items) < 3
-            or not isinstance(marker_02077.items[2], (bytes, bytearray))
-            or len(marker_02077.items[2]) < 39
-        ):
-            raise ValueError("Invalid built-in marker UUID payload.")
-        payload2 = bytearray(marker_02077.items[2])
-        payload2[23:39] = uuid.uuid4().bytes
-        marker_02077.items[2] = payload2
-
-        if comment_bytes:
-            # Native before/after proves both UInt32LE-prefixed copies. Keep
-            # all opaque bytes, the one-property geometry and the UUID intact.
-            offset = 26 + new_len + 60
-            field = struct.pack("<I", len(comment_bytes)) + comment_bytes
-            marker_02077.items[0] = header[:offset] + field + header[offset + 4:]
-            marker_02077.items[2] = payload2[:4] + field + payload2[8:]
-        self._decode_legacy_marker_comment(marker_02077)
-
-        # Template offsets refer to the standalone byte string, not this
-        # session. Keeping them would pollute the old->new pointer mapping.
+        # The property vector length occurs twice; its extra byte shifts
+        # the first UTF-8 length, not the second one. These are point
+        # profiles only. No conversion of an existing memory location.
+        field = struct.pack("<I", len(comment_bytes)) + comment_bytes
+        count = 2 if profile == "modern" else 1
+        middle = (struct.pack("<d", -1) + b"\xff" * 6 + (b"\xff" * 7 + b"\xbf") * 2
+                  + struct.pack("<dd", 2, 2) + b"\xff" * 4)
+        middle += struct.pack("<I", count) + bytes(count) + b"\x01" + bytes(4) + field
+        middle += (bytes(8) + b"\xff" * 4 + bytes(12) + b"\xff" * 4 + bytes(12)
+                   + struct.pack("<HI", 0x11 if count == 2 else 0x15, count))
+        header = (struct.pack("<HII", index, 0x0903, len(new_name_bytes)) + new_name_bytes
+                  + struct.pack("<QQ", tc_samples, tc_samples) + middle)
+        tail = bytes(4) + field + bytes(13) + b"\xff\xff" + uuid.uuid4().bytes + b"\xff" * 12
+        color = (0, 219, 50) if count == 2 else (63, 154, 255)
+        marker_02077 = PTBlock(0x12, 0x2077)
+        marker_02077.items = [
+            bytearray(header),
+            *(leaf(3, 0x2506, b"\xff" * 4 + bytes(4)) for _ in range(count)),
+            bytearray(tail),
+            leaf(1, 0x4826, struct.pack("<BHHH", 1, *(v << 8 for v in color))),
+            leaf(1, 0x4826, bytes(7)), leaf(1, 0x4827, bytes(28)), bytearray(8),
+        ]
+        self._decode_point_comment(marker_02077)
         self._wipe_offsets_recursive(marker_02077)
         population_flag = self._prepare_legacy_marker_population_flag(True)
 
@@ -4268,7 +6694,7 @@ class ProToolsSession:
         name length, Boolean population byte, repeated UInt32 ID. Only +6
         changes. Missing optional catalogues preserve the historical API;
         present but ambiguous/unknown catalogues are never guessed.
-        This does not adopt the modern two-0x2506 marker payload profile.
+        Both supported point profiles use the same population flag.
         """
         roots = self._root_blocks(0x2519)
         if not roots:
@@ -4308,57 +6734,31 @@ class ProToolsSession:
             raise ValueError("A unique legacy marker ruler-zero population entry is required.")
         return targets[0]
 
-    @staticmethod
-    def _validated_deletable_point_marker(marker):
-        """Decode identity only in the corroborated legacy point-marker shape.
-
-        Unknown primary settings/UI bytes and UUIDs are never rewritten.
-        The native deletion oracle has one legacy ruler assignment (ordinal 0).
-        Compact modern, range and multi-ruler layouts are not inferred here.
-        """
-        def fail(reason):
-            raise ValueError("Unsupported point-marker deletion profile (%s)." % reason)
-
-        if (not isinstance(marker, PTBlock) or marker.block_type != 0x12
-                or marker.content_type != 0x2077 or len(marker.items) != 7):
-            fail("marker shape")
+    @classmethod
+    def _validated_deletable_point_marker(cls, marker):
+        """Only remove fully validated one-/two-property points on ruler zero."""
+        cls._decode_point_comment(marker)
+        if (len(marker.items) not in (7, 8) or bytes(marker.items[-1]) != bytes(8)
+                or marker.items[0][2:6] != b"\x03\x09\x00\x00"
+                or marker.items[-5][:4] != bytes(4)):
+            raise ValueError("Unsupported point-marker deletion profile or ruler.")
+        if len(marker.items) == 8 and any(
+                prop.items[0] != b"\xff" * 4 + bytes(4) for prop in marker.items[1:3]):
+            raise ValueError("Unsupported two-property marker settings.")
         p = marker.items[0]
-        if not isinstance(p, (bytes, bytearray)) or len(p) < 136:
-            fail("primary payload")
-        index = struct.unpack_from("<H", p, 0)[0]
-        nlen = struct.unpack_from("<I", p, 6)[0]
-        if not index or p[2:6] != b"\x03\x09\x00\x00" or len(p) != 136 + nlen:
-            fail("point header/name length")
-        try:
-            name = bytes(p[10:10 + nlen]).decode("utf-8")
-        except UnicodeDecodeError as exc:
-            raise ValueError("Invalid UTF-8 point-marker name.") from exc
-        if "\x00" in name:
-            fail("NUL in name")
-        first, second = struct.unpack_from("<qq", p, 10 + nlen)
-        if first < 0 or first != second:
-            fail("point timestamps")
-        for position, block_type, content_type, size in (
-                (1, 3, 0x2506, 8), (3, 1, 0x4826, 7),
-                (4, 1, 0x4826, 7), (5, 1, 0x4827, 28)):
-            child = marker.items[position]
-            if (not isinstance(child, PTBlock) or child.block_type != block_type
-                    or child.content_type != content_type or len(child.items) != 1
-                    or not isinstance(child.items[0], (bytes, bytearray))
-                    or len(child.items[0]) != size):
-                fail("child geometry")
-        identity = marker.items[2]
-        if (not isinstance(identity, (bytes, bytearray)) or len(identity) != 51
-                or identity[:23] != bytes(20) + b"\x00\xff\xff"
-                or identity[39:] != b"\xff" * 12):
-            fail("UUID envelope")
-        assignment = marker.items[-1]
-        if not isinstance(assignment, (bytes, bytearray)) or bytes(assignment) != bytes(8):
-            fail("legacy ruler assignment")
+        index = struct.unpack_from("<H", p)[0]
+        length = struct.unpack_from("<I", p, 6)[0]
+        vector = 26 + length + 54 + len(marker.items) - 6
+        if (struct.unpack_from("<I", p, vector)[0] != 1
+                or struct.unpack_from("<Q", p, 10 + length)[0] >= _TICK_ANCHOR_FLAG):
+            raise ValueError("Unsupported point-marker settings or timebase.")
+        name = p[10:10+length].decode("utf-8")
+        if not index or "\x00" in name:
+            raise ValueError("Invalid point-marker identity.")
         return index, name
 
     def delete_marker(self, index=None, name=None):
-        """Remove matching point markers from one verified legacy ruler.
+        """Remove matching points from one verified ruler-zero container.
 
         Supply an index (integer 1..65535, not bool), an exact UTF-8 name,
         or both (AND). A name can match several distinct-index markers.
@@ -4367,7 +6767,7 @@ class ProToolsSession:
         metadata before mutation. Preserve surviving objects/UUIDs, numbering
         and the opaque eight-byte trailer, even when the count becomes zero.
         Register every removed subtree offset/type for save's existing TOC
-        purge. No implicit save, track/clip edit or new marker profile.
+        purge. No implicit save, track/clip edit or marker profile conversion.
         Legacy native comparison and API opening/save/reopening verified.
         """
         if index is None and name is None:
@@ -4475,10 +6875,79 @@ class ProToolsSession:
         self.sample_rate = sample_rate
         self.frame_rate_enum = struct.unpack_from(fmt, frame_block.items[0], 40)[0]
 
-    def _resolve_unique_clip_id(self, clip_name):
-        if not isinstance(clip_name, str) or not clip_name:
-            raise ValueError("clip_name must be a non-empty string.")
+    def _session_start_fields(self):
+        """Validate the two frame counts, not the unrelated text labels."""
+        roots = self._root_blocks(0x204d)
+        if (len(roots) != 1 or roots[0].block_type != 5 or len(roots[0].items) != 1
+                or not isinstance(roots[0].items[0], (bytes, bytearray))):
+            raise ValueError("Expected one native 0x204d Session Start record.")
+        block = roots[0]
+        raw = block.items[0]
+        # The first TC string ends immediately before the exact rate at +40.
+        # The second can be one byte longer for three-digit frame numbers.
+        import re
 
+        if (len(raw) not in (67, 68) or struct.unpack_from("<I", raw, 25)[0] != 11
+                or raw[4:9] != bytes(5) or raw[13:17] != bytes(4)
+                or not re.fullmatch(rb"[0-9]{2}:[0-9]{2}:[0-9]{2}[:;][0-9]{2}", raw[29:40])
+                or not re.fullmatch(rb"[0-9]{2}:[0-9]{2}:[0-9]{2}[:;][0-9]{2,3}", raw[56:])
+                or struct.unpack_from("<I", raw, 52)[0] != len(raw) - 56
+                or struct.unpack_from("<I", raw, 40)[0] != self.frame_rate_enum):
+            raise ValueError("Unsupported 0x204d Session Start layout.")
+        first = struct.unpack_from("<I", raw, 9)[0]
+        second = struct.unpack_from("<I", raw, 44)[0]
+        if first != second:
+            raise ValueError("Session Start frame counts disagree.")
+        engine = TimecodeEngine(self.sample_rate, self.frame_rate_enum)
+        engine.get_frame_rate()
+        # A zero origin has the same value under both clocks. There is no
+        # evidence that non-zero high-rate or DF copies use the same units.
+        if first and (engine._nominal_fps() > 30 or engine._drop_frame_count()):
+            raise NotImplementedError("Nonzero Session Start requires non-drop 24/25/30 nominal fps.")
+        return block, first, engine
+
+    def get_session_start(self):
+        """Return the stored origin as frames, timecode and nominal fps.
+
+        This is metadata, not an offset implicitly added to audio or markers.
+        """
+        _, frames, engine = self._session_start_fields()
+        return {"frames": frames, "timecode": engine._format_frames(frames),
+                "fps": engine._nominal_fps()}
+
+    def set_session_start(self, timecode=None, frames=None):
+        """Change only the mirrored Session Start on a native non-drop profile.
+
+        Supply HH:MM:SS:FF or frames= (zero-based frame count). No sample,
+        tempo, placement, timecode-rate or media timestamp is rewritten.
+        Return the stored frame count. Save explicitly.
+        """
+        if (timecode is None) == (frames is None):
+            raise ValueError("Supply either timecode or frames.")
+        block, current, engine = self._session_start_fields()
+        if timecode is not None:
+            if not isinstance(timecode, str):
+                raise TypeError("Session Start timecode must be a string.")
+            fields = timecode.split(":")
+            if (len(fields) != 4 or not timecode.isascii()
+                    or not all(part.isdigit() for part in fields)):
+                raise ValueError("Expected HH:MM:SS:FF for Session Start.")
+            frames = engine._position_frames(*(int(part) for part in fields))
+        if isinstance(frames, bool) or not isinstance(frames, int):
+            raise TypeError("Session Start frames must be an integer.")
+        if not 0 <= frames <= 0xffffffff:
+            raise ValueError("Session Start must fit UInt32 frames.")
+        if frames != current:
+            if engine._nominal_fps() > 30 or engine._drop_frame_count():
+                raise NotImplementedError("Session Start editing requires non-drop 24/25/30 nominal fps.")
+            raw = bytearray(block.items[0])
+            for offset in (9, 44):
+                struct.pack_into("<I", raw, offset, frames)
+            block.items[0] = raw
+        return frames
+
+    def _audio_name_entries(self):
+        """Validate the complete Audio dictionary before any name-based edit."""
         clip_lists = self._root_blocks(0x262a)
         if not clip_lists:
             raise ValueError("No clips found in session.")
@@ -4503,8 +6972,8 @@ class ProToolsSession:
                 f"actual={len(clip_definitions)}."
             )
 
-        matching_ids = []
-        for region_id, definition in enumerate(clip_definitions):
+        entries = []
+        for definition in clip_definitions:
             names = [
                 child for child in definition.items
                 if isinstance(child, PTBlock) and child.content_type == 0x2628
@@ -4523,9 +6992,15 @@ class ProToolsSession:
                 name = payload[4:4 + name_length].decode('utf-8').strip('\x00')
             except UnicodeDecodeError as exc:
                 raise ValueError("Invalid UTF-8 clip name.") from exc
-            if name == clip_name:
-                matching_ids.append(region_id)
+            entries.append((names[0], name))
+        return entries
 
+    def _resolve_unique_clip_id(self, clip_name, entries=None):
+        if not isinstance(clip_name, str) or not clip_name:
+            raise ValueError("clip_name must be a non-empty string.")
+        if entries is None:
+            entries = self._audio_name_entries()
+        matching_ids = [i for i, (_, name) in enumerate(entries) if name == clip_name]
         if not matching_ids:
             raise ValueError(f"Clip '{clip_name}' not found in session.")
         if len(matching_ids) != 1:
@@ -4556,34 +7031,29 @@ class ProToolsSession:
             )
         if clip_id < 0 or clip_id >= len(definitions):
             raise ValueError(f"Unknown clip ID {clip_id}.")
-        payload_blocks = [
-            item for item in definitions[clip_id].items
-            if isinstance(item, PTBlock) and item.content_type == 0x2628
-        ]
-        if (
-            len(payload_blocks) != 1
-            or not payload_blocks[0].items
-            or not isinstance(payload_blocks[0].items[0], (bytes, bytearray))
-        ):
-            raise ValueError("Invalid 0x2629 clip definition.")
-        return self._decode_audio_clip_payload(payload_blocks[0].items[0])
+        return self._decode_audio_definition(definitions[clip_id])
 
     def _editable_audio_clip_info_by_id(self, clip_id):
         """Keep newly decoded Sync Point geometry out of unverified writers."""
         info = self._audio_clip_info_by_id(clip_id)
         if "sync_offset" in info:
             raise NotImplementedError(
-                "Editing the 0x22 audio Sync Point layout is not verified; "
+                "Editing the audio Sync Point layout is not verified; "
                 "this profile is supported for reading only."
             )
         return info
 
     def _validated_main_timeline_events(self, allow_anonymous=False):
         """Return validated direct events from the visible 0x1054 playlists."""
-        timeline_events = []
         playlists = self._validated_main_playlists(allow_anonymous=allow_anonymous)
         if not playlists:
             raise ValueError("No main track map (0x1054) found.")
+        return self._timeline_events_from_playlists(playlists)
+
+    @staticmethod
+    def _timeline_events_from_playlists(playlists):
+        """Inspect each event of an already validated main playlist list."""
+        timeline_events = []
         for playlist, _, events in playlists:
             for event in events:
                 event_payloads = [
@@ -4604,6 +7074,49 @@ class ProToolsSession:
 
         return timeline_events
 
+    def _check_new_audio_ids(self, first, count, *, ignore_visible=False):
+        """Never turn a dangling reference into an unintended placement.
+
+        A Clip Bin append can affect every playlist, including hidden ones.
+        Only relink has a dedicated, transactional purge of visible orphans.
+        Do not remove events from other operations or confuse group/fade IDs
+        with the audio namespace.
+        """
+        if not count:
+            return
+        if first + count > 0xffffffff:
+            raise OverflowError("Audio Clip List count exceeds UInt32.")
+        visible = ({id(e) for _, e, _, _ in self._validated_main_timeline_events()}
+                   if ignore_visible else set())
+        for root in self._content_root_items():
+            if not isinstance(root, PTBlock):
+                continue
+            for event in root.get_all_blocks(0x1050):
+                for child in event.items:
+                    if not isinstance(child, PTBlock) or child.content_type != 0x104f:
+                        continue
+                    if (not child.items or not isinstance(child.items[0], (bytes, bytearray))
+                            or len(child.items[0]) < 16):
+                        raise ValueError("Invalid 0x104f event while checking new audio IDs.")
+                    payload = child.items[0]
+                    index = struct.unpack_from("<I", payload, 2)[0]
+                    if id(event) in visible:
+                        # Only the writer purges these. Check here that the
+                        # same candidates are actually safe to remove.
+                        if index >= first:
+                            self._can_purge_audio_event(event, payload)
+                        continue
+                    if (first <= index < first + count
+                            and self._audio_timeline_event_kind(event, payload, reading=True) == "audio"):
+                        raise ValueError(f"New clip ID {index} would activate a dangling audio event.")
+
+    @classmethod
+    def _can_purge_audio_event(cls, event, payload):
+        if cls._audio_timeline_event_kind(event, payload, reading=True) != "audio":
+            return False
+        cls._require_relink_event(event, payload)
+        return True
+
     def _purge_dangling_audio_timeline_events(self, clip_count):
         """Remove audio-shaped events that cannot reference the Clip List.
 
@@ -4621,9 +7134,8 @@ class ProToolsSession:
 
         dangling_by_playlist = {}
         for playlist, event, _, payload in self._validated_main_timeline_events():
-            if self._audio_timeline_event_kind(event, payload) != "audio":
-                continue
-            if struct.unpack_from("<I", payload, 2)[0] >= clip_count:
+            if (struct.unpack_from("<I", payload, 2)[0] >= clip_count
+                    and self._can_purge_audio_event(event, payload)):
                 dangling_by_playlist.setdefault(id(playlist), (playlist, []))[1].append(
                     event
                 )
@@ -4644,14 +7156,59 @@ class ProToolsSession:
             playlist.items[0] = header
 
     @staticmethod
-    def _audio_timeline_event_kind(event, payload):
-        """Classify a type-0x03 event as audio or Clip Group macro."""
-        if payload[15] != 0x03:
+    def _native_event_tail(event, payload):
+        """Return the direct tail only for a verified 1050/104f envelope."""
+        if (len(payload) != 35 or len(event.items) != 2
+                or not isinstance(event.items[0], PTBlock)
+                or event.items[0].content_type != 0x104f
+                or event.items[0].block_type != 10
+                or not isinstance(event.items[1], (bytes, bytearray))
+                or len(event.items[1]) != event.block_type or event.block_type not in (2, 3)):
+            return None
+        return event.items[1]
+
+    @classmethod
+    def _is_fade_event(cls, event, payload):
+        """In a native envelope the tail wins over the ambiguous +15 byte.
+
+        Terminal fade-outs can carry 03 and the same ID as an audio clip.
+        Conversely an audio event can carry 01. Neither the ordinal, mute
+        status, nor position in the playlist distinguishes these cases.
+        """
+        if payload[15] not in (1, 3):
+            return False
+        tail = cls._native_event_tail(event, payload)
+        if tail in (b"\x01\x01\x01", b"\x01\x01"):
+            return True
+        if tail in (b"\x00\x01\x01", b"\x00\x01"):
+            return False
+        return payload[15] == 1
+
+    @classmethod
+    def _audio_timeline_event_kind(cls, event, payload, *, reading=False):
+        """Classify audio and Clip Group macros, never fade ordinals."""
+        if payload[15] not in (1, 3) or cls._is_fade_event(event, payload):
             return None
         secondary_payload = b"".join(
             bytes(item) for item in event.items
             if isinstance(item, (bytes, bytearray))
         )
+        if (reading and secondary_payload == b"\x00\x01"
+                and cls._native_event_tail(event, payload) is not None):
+            return "audio"
+        if (secondary_payload == b"\x00\x01\x01"
+                and payload[15:20] == b"\x03\xfe\xff\x01\x00"
+                and cls._native_event_tail(event, payload) is not None):
+            # Some producers retain the group discriminator at +18 but
+            # emit the ordinary audio tail. Never rebind that ordinal to
+            # an unrelated audio definition, even if both IDs exist.
+            if not reading:
+                raise ValueError("Editing this alternate Clip Group event is not verified.")
+            return "clip_group"
+        if payload[15] == 1 and not reading:
+            raise ValueError("Editing this alternate audio event is not verified.")
+        if not reading and len(payload) > 35 and payload[19:21] == b"\x01\x5a":
+            raise ValueError("Editing a looped audio event is not verified.")
         if secondary_payload in (b"\x00\x01\x01", b"\x01\x01\x01"):
             return "audio"
         if secondary_payload == b"\x00\x00\x01":
@@ -4704,7 +7261,7 @@ class ProToolsSession:
         if timeline_events is None:
             timeline_events = self._validated_main_timeline_events()
         fade_entries = [
-            entry for entry in timeline_events if entry[3][15] == 0x01
+            entry for entry in timeline_events if self._is_fade_event(entry[1], entry[3])
         ]
         has_geometry_root = bool(self._root_blocks(0x2630))
         if not fade_entries and not has_geometry_root:
@@ -4743,6 +7300,33 @@ class ProToolsSession:
         return length
 
     @staticmethod
+    def _decode_variable_crossfade(payload):
+        """Read native UInt8/16 or UInt24/24 Equal Power spans."""
+        selector, a, b = {33: (0x21, 1, 2), 36: (0x33, 3, 3)}[len(payload)]
+        if (payload[:8] != bytes(5) + bytes([selector, 0, 0])
+                or payload[8+a+b:10+a+b] != b"\x01\x01"):
+            raise ValueError("Unsupported 0x262f variable Crossfade layout.")
+        pre = int.from_bytes(payload[8:8+a], "little")
+        length = int.from_bytes(payload[8+a:8+a+b], "little")
+        if not 0 < pre <= length:
+            raise ValueError("Invalid variable Crossfade extent.")
+        return pre, length
+
+    @staticmethod
+    def _decode_fade_in_length(payload):
+        """Read the usual UInt16 and the corroborated UInt24 fade-in."""
+        if len(payload) == 22:
+            return struct.unpack_from("<H", payload, 8)[0]
+        if (len(payload) != 23 or payload[:8] != b"\x00\x00\x00\x00\x00\x30\x00\x00"
+                or payload[11] != 3 or payload[12] not in (1, 2)
+                or payload[13:] != bytes(10)):
+            raise ValueError("Unsupported 0x262f UInt24 Fade In layout.")
+        length = int.from_bytes(payload[8:11], "little")
+        if not length:
+            raise ValueError("Fade In duration must be positive.")
+        return length
+
+    @staticmethod
     def _decode_fade_out_length(payload):
         """Read legacy UInt16 or verified native repeated-UInt24 fade-outs."""
         if len(payload) in (26, 27):
@@ -4773,14 +7357,14 @@ class ProToolsSession:
             ):
                 raise ValueError("Invalid 0x262f fade geometry payload.")
             geometry_length = len(geometry.items[0])
-            anchor = struct.unpack_from("<Q", entry[3], 7)[0]
-            if geometry_length == 32 and anchor in (start_samples, end_samples):
+            anchor = self._event_anchor(entry[3])
+            if geometry_length in (32, 33, 36) and anchor in (start_samples, end_samples):
                 raise NotImplementedError(
-                    "Editing audio attached to a compact 32-byte crossfade "
+                    f"Editing audio attached to a compact {geometry_length}-byte crossfade "
                     "is not verified."
                 )
             is_related = (
-                (geometry_length == 22 and anchor == start_samples)
+                (geometry_length in (22, 23) and anchor == start_samples)
                 or (geometry_length in (26, 27, 29) and anchor == end_samples)
                 or (geometry_length == 34 and anchor in (start_samples, end_samples))
             )
@@ -4825,7 +7409,7 @@ class ProToolsSession:
             raise ValueError("Unsupported clip-deletion event payload length.")
         if payload[33] != 0:
             raise NotImplementedError("Deleting a clip linked to a crossfade is not supported safely.")
-        start = struct.unpack_from("<Q", payload, 7)[0]
+        start = self._event_anchor(payload)
         length = self._editable_audio_clip_info_by_id(clip_id)["length"]
         end = start + length
         if length <= 0 or end > 0xffffffffffffffff:
@@ -4838,7 +7422,7 @@ class ProToolsSession:
         for entry, _, geom in bindings:
             if entry[0] is not playlist:
                 continue
-            anchor = struct.unpack_from("<Q", entry[3], 7)[0]
+            anchor = self._event_anchor(entry[3])
             if (len(geom.items[0]) not in (22, 26, 27, 29, 34)
                     or (start <= anchor <= end and id(entry[1]) not in related_ids)):
                 raise ValueError("Unverified fade association for clip deletion.")
@@ -4866,7 +7450,7 @@ class ProToolsSession:
                     owners.append(item)
             if len(owners) != 1:
                 raise ValueError("Attached fade-out ownership is ambiguous.")
-            if (len(entry[3]) != 35 or entry[3][33] != 0
+            if (len(entry[3]) != 35 or entry[3][15] != 0x01 or entry[3][33] != 0
                     or b"".join(bytes(i) for i in entry[1].items
                                 if isinstance(i, (bytes, bytearray))) != b"\x01\x01\x01"
                     or geometry_root.block_type != 1 or len(geometry_root.items) != 2
@@ -4910,7 +7494,7 @@ class ProToolsSession:
         """Mute or unmute every visible audio placement of a clip.
 
         Fade geometry IDs can numerically collide with audio clip IDs, so only
-        direct audio events (0x1050 -> 0x104f with event type 0x03) in the main
+        classified audio events (0x1050 -> 0x104f, excluding fades) in the main
         0x1054 playlists are eligible. Hidden group playlists are untouched.
         """
         if not isinstance(mute, bool):
@@ -4957,19 +7541,57 @@ class ProToolsSession:
             raise ValueError("Target timecode falls on a dropped frame number.")
 
         target_samples = engine.timecode_to_samples(hh, mm, ss, ff)
-        if target_samples < 0 or target_samples > 0xFFFFFFFFFFFFFFFF:
-            raise ValueError("Target sample position is outside the UInt64 range.")
+        clip_id = self._resolve_unique_clip_id(clip_name)
+        return self._move_audio_placement(clip_name, {clip_id}, None, target_samples, None)
 
-        region_id = self._resolve_unique_clip_id(clip_name)
-        timeline_events = self._validated_main_timeline_events()
-        clip_info = self._editable_audio_clip_info_by_id(region_id)
+    def move_clip_samples(self, clip_name, from_samples, to_samples, *, track=None, clip_id=None):
+        """Move one main Audio placement, using exact sample positions.
+
+        Repeated names and placements are allowed only if the source is
+        unique after applying the optional track name and Audio clip_id.
+        Keep the source in its playlist. No fade, group or Sync Point edits.
+        """
+        if not isinstance(clip_name, str) or not clip_name or "\0" in clip_name:
+            raise ValueError("clip_name must be a non-empty string without NUL.")
+        for value in (from_samples, to_samples):
+            if not isinstance(value, int) or isinstance(value, bool):
+                raise TypeError("Clip positions must be integer samples.")
+            if not 0 <= value < _TICK_ANCHOR_FLAG:
+                raise ValueError("Clip positions must be unflagged sample offsets.")
+        if track is not None and (not isinstance(track, str) or not track or "\0" in track):
+            raise ValueError("track must be a non-empty playlist name.")
+        if clip_id is not None and (isinstance(clip_id, bool) or not isinstance(clip_id, int)):
+            raise TypeError("clip_id must be an Audio definition index.")
+        ids = {i for i, (_, name) in enumerate(self._audio_name_entries())
+               if name == clip_name and (clip_id is None or i == clip_id)}
+        if not ids:
+            raise ValueError("No Audio definition matches the requested clip name and ID.")
+        return self._move_audio_placement(clip_name, ids, from_samples, to_samples, track)
+
+    def _move_audio_placement(self, clip_name, ids, source, target_samples, track):
+        if not 0 <= target_samples < _TICK_ANCHOR_FLAG:
+            raise ValueError("Target is outside the unflagged sample range.")
+        playlists = self._validated_main_playlists()
+        if not playlists:
+            raise ValueError("No main track map (0x1054) found.")
+        names = {id(pl): name for pl, name, _ in playlists}
+        timeline_events = self._timeline_events_from_playlists(playlists)
         placements = []
+        infos = {}
         for entry in timeline_events:
-            _, event, _, payload = entry
+            pl, event, _, payload = entry
+            if track is not None and names[id(pl)] != track:
+                continue
             if self._audio_timeline_event_kind(event, payload) != "audio":
                 continue
-            if struct.unpack_from("<I", payload, 2)[0] == region_id:
-                placements.append(entry)
+            region_id = struct.unpack_from("<I", payload, 2)[0]
+            if region_id not in ids:
+                continue
+            if region_id not in infos:
+                infos[region_id] = self._audio_clip_info_by_id(region_id)
+            info = infos[region_id]
+            if source is None or self._audio_placement_start(payload, info) == source:
+                placements.append((entry, info))
         if not placements:
             raise ValueError(f"Clip '{clip_name}' has no visible audio placement.")
         if len(placements) != 1:
@@ -4978,9 +7600,17 @@ class ProToolsSession:
                 "the move target is ambiguous."
             )
 
-        target_playlist, _, target_b104f, target_original_payload = placements[0]
-        original_start = struct.unpack_from("<Q", target_original_payload, 7)[0]
-        has_fade_events = any(entry[3][15] == 0x01 for entry in timeline_events)
+        (target_playlist, target_event, target_b104f, target_original_payload), clip_info = placements[0]
+        if "sync_offset" in clip_info:
+            raise NotImplementedError("Editing the audio Sync Point layout is not verified; "
+                                      "this profile is supported for reading only.")
+        original_start = self._event_anchor(target_original_payload)
+        # Sorting raw sample and musical timestamps together would corrupt
+        # the placement order. Check the target playlist before any write.
+        for pl, _, _, data in timeline_events:
+            if pl is target_playlist:
+                self._event_anchor(data)
+        has_fade_events = any(self._is_fade_event(e, p) for _, e, _, p in timeline_events)
         if has_fade_events:
             clip_length = clip_info["length"]
             related_fades = self._fade_bindings_for_audio_placement(
@@ -4992,10 +7622,14 @@ class ProToolsSession:
             raise NotImplementedError(
                 "Moving a clip with attached fades is not supported safely yet."
             )
+        if target_samples == original_start:
+            return 1
+        if has_fade_events and self._fade_bindings_for_audio_placement(
+                target_samples, clip_info["length"], target_playlist, timeline_events):
+            raise ValueError("The destination would make a fade association ambiguous.")
 
         target_payload = bytearray(target_b104f.items[0])
         struct.pack_into("<Q", target_payload, 7, target_samples)
-        target_b104f.items[0] = target_payload
 
         # Keep the direct 0x1050 slots chronological while preserving every
         # raw/non-event item at its exact position in the playlist.
@@ -5005,6 +7639,8 @@ class ProToolsSession:
         ]
 
         def event_timestamp(event):
+            if event is target_event:
+                return target_samples
             b104f = next(
                 child for child in event.items
                 if isinstance(child, PTBlock) and child.content_type == 0x104f
@@ -5015,6 +7651,7 @@ class ProToolsSession:
             (target_playlist.items[index] for index in event_slots),
             key=event_timestamp,
         )
+        target_b104f.items[0] = target_payload
         for index, event in zip(event_slots, sorted_events):
             target_playlist.items[index] = event
 
@@ -5042,45 +7679,61 @@ class ProToolsSession:
         if len(name_bytes) > 0xFFFFFFFF:
             raise ValueError("New clip name is too long for the PTX format.")
 
-        target_id = self._resolve_unique_clip_id(old_name)
-        b262a = self._root_blocks(0x262a)[0]
-        definitions = [
-            child for child in b262a.items
-            if isinstance(child, PTBlock) and child.content_type == 0x2629
-        ]
-
-        target_b2628 = None
-        target_payload = None
-        target_name_length = None
-        for clip_id, definition in enumerate(definitions):
-            name_blocks = [
-                child for child in definition.items
-                if isinstance(child, PTBlock) and child.content_type == 0x2628
-            ]
-            # _resolve_unique_clip_id() has already validated this structure and
-            # every UTF-8 name. Repeat only the extraction needed for mutation.
-            b2628 = name_blocks[0]
-            payload = b2628.items[0]
-            name_length = struct.unpack_from("<I", payload, 0)[0]
-            current_name = payload[4:4 + name_length].decode("utf-8").strip("\x00")
-            if clip_id != target_id and current_name == new_name:
-                raise ValueError(f"Clip name '{new_name}' already exists in the session.")
-            if clip_id == target_id:
-                target_b2628 = b2628
-                target_payload = payload
-                target_name_length = name_length
-
-        if target_b2628 is None:
-            raise ValueError("Resolved clip definition disappeared before rename.")
-
-        new_payload = bytearray(
-            4 + len(name_bytes) + (len(target_payload) - (4 + target_name_length))
-        )
-        struct.pack_into("<I", new_payload, 0, len(name_bytes))
-        new_payload[4:4 + len(name_bytes)] = name_bytes
-        new_payload[4 + len(name_bytes):] = target_payload[4 + target_name_length:]
-        target_b2628.items[0] = new_payload
+        entries = self._audio_name_entries()
+        target_id = self._resolve_unique_clip_id(old_name, entries)
+        if any(i != target_id and name == new_name for i, (_, name) in enumerate(entries)):
+            raise ValueError(f"Clip name '{new_name}' already exists in the session.")
+        target = entries[target_id][0]
+        target.items[0] = self._renamed_clip_payload(target, name_bytes)
         return 1
+
+    @staticmethod
+    def _renamed_clip_payload(target, name_bytes):
+        payload = target.items[0]
+        start = 4 + struct.unpack_from("<I", payload)[0]
+        if len(name_bytes) + 4 + len(payload) - start > 0xffffffff - 2:
+            raise OverflowError("Renamed clip exceeds the PTX block size.")
+        return bytearray(struct.pack("<I", len(name_bytes)) + name_bytes + payload[start:])
+
+    def make_clip_names_unique(self):
+        """Number duplicate Audio definitions, preserving .A1 etc. channel suffixes.
+
+        Keep the first name in catalog order, reserve existing names before
+        assigning any suffix, and return (clip_id, old_name, new_name) tuples.
+        No media, group, playlist or file name is changed.
+        """
+        import re
+
+        if not self._root_blocks(0x262a):
+            return []
+        entries = self._audio_name_entries()
+        reserved = {name.casefold() for _, name in entries}
+        next_number = {}
+        plans = []
+        renamed = []
+        for index, (target, name) in enumerate(entries):
+            if not name:
+                continue
+            if name not in next_number:
+                next_number[name] = 1
+                continue
+            if "\0" in name:
+                raise ValueError("Embedded NUL in duplicate clip name.")
+            match = re.search(r"\.[Aa][0-9]+\Z", name)
+            base, suffix = (name[:match.start()], match.group()) if match else (name, "")
+            number = next_number[name]
+            while True:
+                candidate = f"{base}-{number:02d}{suffix}"
+                number += 1
+                if candidate.casefold() not in reserved:
+                    break
+            reserved.add(candidate.casefold())
+            next_number[name] = number
+            plans.append((target, self._renamed_clip_payload(target, candidate.encode("utf-8"))))
+            renamed.append((index, name, candidate))
+        for target, payload in plans:
+            target.items[0] = payload
+        return renamed
 
     def _serialize_fixed_record_items(self, items, error_message):
         """Reassemble raw bytes that may contain a falsely parsed empty block."""
@@ -5432,7 +8085,7 @@ class ProToolsSession:
         detail.items[tail_index] = tail
 
     def _configure_imported_audio_clip_definition(
-        self, definition, metadata, clip_id, media_index, profile
+        self, definition, metadata, media_index, profile
     ):
         """Patch one cloned native parent definition and its physical link."""
         import uuid
@@ -5442,7 +8095,7 @@ class ProToolsSession:
         media_start, media_end, media_raw = media_span
 
         identity = bytearray(identity_raw)
-        struct.pack_into("<I", identity, 0, clip_id)
+        struct.pack_into("<I", identity, 0, media_index)
         identity[23:39] = uuid.uuid4().bytes
 
         media_link = bytearray(media_raw)
@@ -5646,7 +8299,7 @@ class ProToolsSession:
                 media_entry, metadata, index, base_filetime + index, profile
             )
             self._configure_imported_audio_clip_definition(
-                definition, metadata, index, index, profile
+                definition, metadata, index, profile
             )
             media_entries.append(media_entry)
             definitions.append(definition)
@@ -5797,6 +8450,7 @@ class ProToolsSession:
             raise ValueError("Import requires a consistent direct audio Clip List counter.")
         prototypes = []
         existing_uuids = set()
+        self._check_new_audio_ids(len(definitions), 1)
         for definition in definitions:
             block = single(definition, 0x2628)
             if len(block.items) != 1 or not isinstance(block.items[0], (bytes, bytearray)):
@@ -5894,7 +8548,7 @@ class ProToolsSession:
         single(new_media, 0x1001).items[0][22:31] = metadata["file_identifier"]
         new_definition = copy.deepcopy(prototype)
         self._configure_imported_audio_clip_definition(
-            new_definition, metadata, new_media_index, new_media_index, profile
+            new_definition, metadata, new_media_index, profile
         )
         new_payload = single(new_definition, 0x2628).items[0]
         a = 4 + len(clip_name.encode("utf-8"))
@@ -5930,7 +8584,12 @@ class ProToolsSession:
         new_audio_path,
         replacement_audio_path=None,
     ):
-        """Clone one WAV identity and relink one exact placement to it."""
+        """Clone one WAV identity and relink one exact placement to it.
+
+        The original definition remains in the Clip List, so new_clip_name
+        must be unique. The new WAV path must be unused until publication.
+        On POSIX, publication requires hard links within the output folder.
+        """
         original_root_items = copy.deepcopy(self.root_items)
         original_removed_offsets = list(getattr(self, "_removed_offsets", []))
         try:
@@ -6048,6 +8707,11 @@ class ProToolsSession:
             raise ValueError("A unique root 0x0002 pointer table is required.")
         table = tables[0]
         payload = self._raw_0002_payload(table)
+        native = _PointerTable.parse(payload)
+        if native is not None:
+            native.append(payload, anchor_offset, new_offset)
+            table.items = [payload]
+            return
         records = self._validate_0002_record_layout(payload)
         pointer_format = ">I" if self.is_bigendian else "<I"
         matching = [
@@ -6219,7 +8883,7 @@ class ProToolsSession:
             raise ValueError("Clip Group definition and metadata counts do not match.")
         if group_count >= 0x100:
             raise NotImplementedError(
-                "The verified Clip Group ID trailer supports at most 255 groups."
+                "The verified Clip Group ID trailer supports at most 256 groups (IDs 0-255)."
             )
 
         definition_names = []
@@ -6237,6 +8901,7 @@ class ProToolsSession:
             name_length = struct.unpack_from("<I", payload, 0)[0]
             if 4 + name_length > len(payload):
                 raise ValueError("Truncated Clip Group definition name.")
+            self._reject_split_group_edit(payload, name_length)
             try:
                 definition_names.append(payload[4:4 + name_length].decode("utf-8"))
             except UnicodeDecodeError as exc:
@@ -6362,8 +9027,7 @@ class ProToolsSession:
                     if (
                         playlist is target_playlist
                         and len(payload) == 35
-                        and payload[15] == 0x03
-                        and tail in (b"\x00\x01\x01", b"\x01\x01\x01")
+                        and self._audio_timeline_event_kind(event, payload) == "audio"
                         and struct.unpack_from("<Q", payload, 7)[0] == start_samples
                     ):
                         target_audio_matches.append(event)
@@ -6601,6 +9265,7 @@ class ProToolsSession:
             name_length = struct.unpack_from("<I", payload, 0)[0]
             if 4 + name_length > len(payload):
                 raise ValueError("Truncated empty Clip Group name.")
+            self._reject_split_group_edit(payload, name_length)
             try:
                 return payload[4:4 + name_length].decode("utf-8")
             except UnicodeDecodeError as exc:
@@ -6645,7 +9310,7 @@ class ProToolsSession:
             raise ValueError("Empty Clip Group parallel-list counts do not match.")
         if group_count >= 0x100:
             raise NotImplementedError(
-                "The verified empty Clip Group ID trailer supports at most 255 groups."
+                "The verified empty Clip Group ID trailer supports at most 256 groups (IDs 0-255)."
             )
         if group_name in [group_name_from_definition(group) for group in groups]:
             raise ValueError(f"Clip Group '{group_name}' already exists.")
@@ -6659,6 +9324,19 @@ class ProToolsSession:
         )
         if hidden_count != group_count:
             raise ValueError("Empty Clip Group hidden-track count does not match groups.")
+        # Insert the first hidden playlist immediately before the opaque
+        # trailer; afterwards keep the native playlist run contiguous.
+        if hidden_tracks:
+            hidden_insert = max(
+                index for index, item in enumerate(hidden_1054.items)
+                if isinstance(item, PTBlock) and item.content_type == 0x1052
+            ) + 1
+        else:
+            trailers = [index for index, item in enumerate(hidden_1054.items)
+                        if isinstance(item, PTBlock) and item.content_type == 0x4828]
+            if len(trailers) != 1:
+                raise ValueError("The empty hidden timeline requires a unique 0x4828 trailer.")
+            hidden_insert = trailers[0]
         expected_hidden_header = b"\x01\x00\x00\x00\x3f\x00\x00\x00\x00\x01\x00"
         for hidden_track in hidden_tracks:
             if (
@@ -6761,17 +9439,6 @@ class ProToolsSession:
         insert_counted(b262c, 0x262b, new_group, group_count)
         insert_counted(b2424, 0x2423, new_name, name_count)
         insert_counted(b2426, 0x2425, new_metadata, metadata_count)
-        hidden_insert = max(
-            (index for index, item in enumerate(hidden_1054.items)
-             if isinstance(item, PTBlock) and item.content_type == 0x1052),
-            default=0,
-        ) + 1
-        # A new hidden track must precede the opaque 0x4828 trailer.
-        if not hidden_tracks:
-            hidden_insert = next(
-                index for index, item in enumerate(hidden_1054.items)
-                if isinstance(item, PTBlock) and item.content_type == 0x4828
-            )
         hidden_1054.items.insert(hidden_insert, new_hidden)
         hidden_counter = bytearray(hidden_1054.items[0])
         struct.pack_into("<I", hidden_counter, 0, hidden_count + 1)
@@ -6832,80 +9499,121 @@ class ProToolsSession:
         }
 
     @staticmethod
-    def _is_verified_relink_2628_layout(source_clip_payload, source_clip_info):
-        """Return whether a 0x2628 payload uses a verified relink geometry.
+    def _relink_reference_layout(payload, info):
+        """Return (offset from attributes, embedded reference), or a root pair.
 
-        This deliberately mirrors the writer's narrow layout contract so a
-        read-only preflight can never advertise a geometry the writer will
-        reject later in the same call path.
+        Use exactly the same byte-width, marker and bounds checks in both
+        preflight and the writer. The generic decoder has already verified
+        the name length, selector and source fields.
         """
-        if not isinstance(source_clip_payload, (bytes, bytearray)):
-            return False
-        try:
-            source_name_length = struct.unpack_from("<I", source_clip_payload, 0)[0]
-        except struct.error:
-            return False
-        source_attributes = 4 + source_name_length
-        if source_attributes + 5 > len(source_clip_payload):
-            return False
+        a = 4 + struct.unpack_from("<I", payload)[0]
+        if payload[a:a + 5] == b"\x00\x00\x30\x44\x00":
+            if len(payload) < a + 16 or payload[a + 8:a + 12] != payload[a + 12:a + 16]:
+                raise ValueError("Invalid root-audio 0x2628 time-reference pair.")
+            return None, None
 
-        # Root-audio uses its own fixed time-reference pair.
-        if (
-            source_attributes + 16 <= len(source_clip_payload)
-            and source_clip_payload[source_attributes:source_attributes + 5]
-            == b"\x00\x00\x30\x44\x00"
-        ):
-            return (
-                struct.unpack_from("<I", source_clip_payload, source_attributes + 8)[0]
-                == struct.unpack_from(
-                    "<I", source_clip_payload, source_attributes + 12
-                )[0]
+        flags = info["flags"]
+        selector, marker, extra = payload[a + 2:a + 5]
+        expected = ((flags >> 8) & 0xf0) | 0x04
+        premiere = flags == 0x3001 and selector == 0x30 and marker in (0x04, 0x84)
+        rx = flags == 0x3000 and selector == 0x20 and marker == 0x44
+        if (flags not in _RELINK_SOURCE_FLAGS or selector not in (0x10, 0x20, 0x30, 0x40)
+                or extra != 0x08 or not (marker == expected or premiere or rx)):
+            raise ValueError(
+                "Relinking requires a verified root or production-virtual 0x2628 layout."
             )
+        offset = 5 + (flags >> 12) + (selector >> 4)
+        if a + offset + 4 > len(payload):
+            raise ValueError("Truncated production-virtual 0x2628 time reference.")
+        return offset, struct.unpack_from("<I", payload, a + offset)[0]
 
-        source_width_by_flags = {
-            0x0000: 0,
-            0x0001: 0,
-            0x2000: 2,
-            0x2001: 2,
-            0x3000: 3,
-            0x3001: 3,
-            0x4001: 4,
-        }
-        length_width_by_selector = {0x10: 1, 0x20: 2, 0x30: 3, 0x40: 4}
-        source_flags = source_clip_info.get("flags")
-        source_width = source_width_by_flags.get(source_flags)
-        width_selector = source_clip_payload[source_attributes + 2]
-        length_width = length_width_by_selector.get(width_selector)
-        layout_marker = source_clip_payload[source_attributes + 3]
-        if source_width is None or length_width is None:
-            return False
+    @staticmethod
+    def _relink_time_references(start, source_offset, embedded, header):
+        """Plan both media and optional clip reference before changing a file."""
+        if start > 0xffffffff:
+            raise ValueError("The verified relink clip timestamp must fit UInt32.")
+        if start < source_offset:
+            raise ValueError("Relink placement cannot precede the clip source offset.")
+        source = struct.unpack_from("<I", header, len(header) - 51)[0]
+        new_media = start - source_offset
+        new_embedded = None
+        if embedded is not None:
+            if embedded < source:
+                raise ValueError("Invalid production-virtual 0x2628 time reference.")
+            new_embedded = new_media + (embedded - source)
+            if new_embedded > 0xffffffff:
+                raise OverflowError("Virtual 0x2628 time reference exceeds UInt32.")
+        return source, new_media, new_embedded
 
-        expected_layout_marker = ((source_flags >> 8) & 0xF0) | 0x04
-        known_premiere_virtual_layout = (
-            source_flags == 0x3001
-            and width_selector == 0x30
-            and layout_marker in (0x04, 0x84)
-            and source_clip_payload[source_attributes + 4] == 0x08
+    def _relink_catalog_counters(self, block, insert, count):
+        """Return the exact UInt32 fields incremented by appending one WAV."""
+        if len(block.items) != 1:
+            raise ValueError("Invalid 0x103a WAV filename catalog structure.")
+        payload = block.items[0]
+        if payload[insert - 4:insert] not in (b"EVAW", bytes(4)):
+            raise ValueError("Invalid 0x103a WAV filename record suffix.")
+        trailer = self._decode_1004_catalog_trailer(payload, insert, count)
+        top = count + len(trailer) + 2
+        if (struct.unpack_from("<I", payload)[0] != top
+                or struct.unpack_from("<I", payload, 5)[0] != top - 1):
+            raise ValueError("Inconsistent 0x103a relink counters.")
+        if top >= 0xffffffff:
+            raise OverflowError("0x103a physical-filename count exceeds UInt32.")
+        return [0, 5] + trailer
+
+    def _relink_media_template(self, entry):
+        """Resolve and validate all fixed media fields before copying any WAV."""
+        infos = [b for b in entry.items if isinstance(b, PTBlock) and b.content_type == 0x1001]
+        details = [b for b in entry.items if isinstance(b, PTBlock) and b.content_type == 0x2106]
+        if len(infos) != 1 or len(details) != 1:
+            raise ValueError("Invalid 0x1003 relink media template.")
+        raw = self._serialize_fixed_record_items(
+            infos[0].items, "Invalid item in a 0x1001 relink media identity."
         )
-        # RX-rendered production clips use the same verified field widths and
-        # embedded-reference equation as the regular 0x3000 layout, but with
-        # the observed 0x44 marker instead of 0x34.
-        known_rx_virtual_layout = (
-            source_flags == 0x3000
-            and width_selector == 0x20
-            and layout_marker == 0x44
-            and source_clip_payload[source_attributes + 4] == 0x08
-        )
-        if (
-            layout_marker != expected_layout_marker
-            and not known_premiere_virtual_layout
-            and not known_rx_virtual_layout
-        ):
-            return False
-        embedded_reference_offset = (
-            source_attributes + 5 + source_width + length_width
-        )
-        return embedded_reference_offset + 4 <= len(source_clip_payload)
+        if len(raw) != 31:
+            raise ValueError("Invalid 0x1001 relink media identity.")
+        headers = [i for i, item in enumerate(details[0].items)
+                   if isinstance(item, (bytes, bytearray)) and len(item) >= 142]
+        tails = [i for i, item in enumerate(details[0].items)
+                 if isinstance(item, (bytes, bytearray)) and len(item) == 58]
+        if len(headers) != 1 or len(tails) != 1 or headers[0] >= tails[0]:
+            raise ValueError("Invalid 0x2106 relink media template.")
+        return infos[0], raw, details[0], headers[0], tails[0]
+
+    def _relink_media_index(self, definition):
+        (_, _, identity), (_, _, link) = self._validated_2629_fixed_records(definition)
+        if identity[22] != 0xff or identity[:4] != link[96:100]:
+            raise ValueError("Invalid 0x2629 relink identity or media reference.")
+        return struct.unpack_from("<I", link, 96)[0]
+
+    @classmethod
+    def _require_relink_event(cls, event, payload):
+        """Do not rewrite an audio event whose geometry is read-only."""
+        try:
+            if cls._audio_timeline_event_kind(event, payload) != "audio":
+                raise ValueError("Expected an audio placement for relink.")
+            cls._event_anchor(payload)
+        except ValueError as exc:
+            raise NotImplementedError(str(exc)) from exc
+
+    def _relink_target(self, track_name, clip_id, start):
+        """Match in samples, not by the raw tick-encoded timeline field."""
+        playlists = [entry for entry in self._validated_main_playlists()
+                     if entry[1] == track_name]
+        candidates = [(event, block, payload)
+                      for _, event, block, payload in self._timeline_events_from_playlists(playlists)
+                      if struct.unpack_from("<I", payload, 2)[0] == clip_id
+                      and self._audio_timeline_event_kind(event, payload, reading=True) == "audio"]
+        anchors = self._timeline_anchor_samples(payload for _, _, payload in candidates)
+        matches = [(event, block, payload) for event, block, payload in candidates
+                   if self._event_anchor(payload, anchors) == start]
+        if len(matches) != 1:
+            raise ValueError(
+                "Relink target must resolve exactly one placement on the requested track."
+            )
+        event, block, payload = matches[0]
+        self._require_relink_event(event, payload)
+        return block
 
     def get_relink_write_status(
         self,
@@ -6943,24 +9651,24 @@ class ProToolsSession:
             if isinstance(item, PTBlock) and item.content_type == 0x2629
         ]
         source_definition = definitions[clip_id]
-        source_clip_info = self._audio_clip_info_by_id(clip_id)
         source_name_blocks = [
             child for child in source_definition.items
             if isinstance(child, PTBlock) and child.content_type == 0x2628
         ]
-        if (
-            len(source_name_blocks) != 1
-            or not source_name_blocks[0].items
-            or not isinstance(source_name_blocks[0].items[0], (bytes, bytearray))
-        ):
+        try:
+            if len(source_name_blocks) != 1 or len(source_name_blocks[0].items) != 1:
+                raise ValueError("Invalid source 0x2628 relink payload.")
+            payload = source_name_blocks[0].items[0]
+            source_clip_info = self._decode_audio_clip_payload(payload)
+        except ValueError:
             return {
                 "supported": False,
                 "code": "unverified_clip_layout",
                 "reason": "La géométrie 0x2628 du clip ne peut pas être vérifiée.",
             }
-        if not self._is_verified_relink_2628_layout(
-            source_name_blocks[0].items[0], source_clip_info
-        ):
+        try:
+            _, embedded = self._relink_reference_layout(payload, source_clip_info)
+        except ValueError:
             return {
                 "supported": False,
                 "code": "unsupported_clip_layout",
@@ -6970,89 +9678,34 @@ class ProToolsSession:
                 ),
             }
 
-        matching_events = []
-        for playlist, visible_track_name, events in self._validated_main_playlists():
-            if visible_track_name != track_name:
-                continue
-            for event in events:
-                payload_blocks = [
-                    child for child in event.items
-                    if isinstance(child, PTBlock) and child.content_type == 0x104f
-                ]
-                if len(payload_blocks) != 1:
-                    raise ValueError("Invalid 0x1050 event structure.")
-                payload_block = payload_blocks[0]
-                if (
-                    not payload_block.items
-                    or not isinstance(payload_block.items[0], (bytes, bytearray))
-                    or len(payload_block.items[0]) < 16
-                ):
-                    raise ValueError("Invalid 0x104f event payload.")
-                payload = payload_block.items[0]
-                if self._audio_timeline_event_kind(event, payload) != "audio":
-                    continue
-                if (
-                    struct.unpack_from("<I", payload, 2)[0] == clip_id
-                    and struct.unpack_from("<Q", payload, 7)[0]
-                    == placement_start_samples
-                ):
-                    matching_events.append(payload_block)
-        if len(matching_events) != 1:
-            raise ValueError(
-                "Relink target must resolve exactly one placement on the requested track."
-            )
+        try:
+            self._relink_target(track_name, clip_id, placement_start_samples)
+        except NotImplementedError as exc:
+            return {"supported": False, "code": "unsupported_placement", "reason": str(exc)}
 
-        # Root-audio clips use the fixed layouts already covered by the
-        # relink writer.  Production definitions with an embedded reference
-        # use either a parent or virtual flag; both variants require the same
-        # physical 0x2106 validation before the writer preserves that value.
-        if source_clip_info["flags"] not in (
-            0x0000, 0x2000, 0x2001, 0x3000, 0x3001, 0x4001,
-        ):
-            return {"supported": True, "code": "not_virtual_media"}
-
-        _, (_, _, media_record) = self._validated_2629_fixed_records(
-            source_definition
-        )
-        source_media_index = struct.unpack_from("<I", media_record, 96)[0]
-        media_roots = self._root_blocks(0x1004)
-        if len(media_roots) != 1:
+        # A zero-width source offset (0x0001) is not grounds to bypass
+        # the physical header: the writer still consumes its time reference.
+        try:
+            source_media_index = self._relink_media_index(source_definition)
+            _, media_entries, name_block, _, insert = self._validated_physical_audio_catalog()
+        except ValueError:
             return {
                 "supported": False,
                 "code": "unverified_media_catalog",
-                "reason": "Le catalogue média 0x1004 ne peut pas être vérifié en lecture seule.",
+                "reason": "Le lien du clip ou le catalogue média 0x1004 ne peut pas être vérifié.",
             }
-        media_entries = [
-            item for item in media_roots[0].items
-            if isinstance(item, PTBlock) and item.content_type == 0x1003
-        ]
         if source_media_index >= len(media_entries):
             return {
                 "supported": False,
                 "code": "unverified_media_catalog",
                 "reason": "L'index média du clip est hors du catalogue 0x1004.",
             }
-        detail_blocks = [
-            child for child in media_entries[source_media_index].items
-            if isinstance(child, PTBlock) and child.content_type == 0x2106
-        ]
-        if len(detail_blocks) != 1:
-            return {
-                "supported": False,
-                "code": "unverified_media_header",
-                "reason": "L'en-tête média 0x2106 du clip ne peut pas être vérifié.",
-            }
-        headers = [
-            item for item in detail_blocks[0].items
-            if isinstance(item, (bytes, bytearray)) and len(item) >= 142
-        ]
-        if len(headers) != 1:
-            return {
-                "supported": False,
-                "code": "unverified_media_header",
-                "reason": "L'en-tête média 0x2106 du clip est ambigu.",
-            }
-        header_length = len(headers[0])
+        try:
+            _, _, detail, h, _ = self._relink_media_template(media_entries[source_media_index])
+        except ValueError as exc:
+            return {"supported": False, "code": "unverified_media_header", "reason": str(exc)}
+        header = detail.items[h]
+        header_length = len(header)
         if header_length not in (142, 151):
             return {
                 "supported": False,
@@ -7063,6 +9716,22 @@ class ProToolsSession:
                 ),
                 "detail_header_length": header_length,
             }
+        try:
+            self._relink_catalog_counters(name_block, insert, len(media_entries))
+            self._check_new_audio_ids(len(definitions), 1, ignore_visible=True)
+        except NotImplementedError as exc:
+            return {"supported": False, "code": "unsupported_placement", "reason": str(exc)}
+        except (ValueError, OverflowError) as exc:
+            return {"supported": False, "code": "unverified_media_catalog", "reason": str(exc)}
+        try:
+            self._relink_time_references(
+                placement_start_samples, source_clip_info["src_offset"], embedded, header
+            )
+        except (ValueError, OverflowError) as exc:
+            return {"supported": False, "code": "invalid_time_reference", "reason": str(exc)}
+        # Retain the previous successful code for this zero-offset profile.
+        if source_clip_info["flags"] == 0x0001:
+            return {"supported": True, "code": "not_virtual_media"}
         return {"supported": True, "code": "verified_virtual_media"}
 
     def _relink_clip_impl(
@@ -7134,7 +9803,7 @@ class ProToolsSession:
             )
         if os.path.normcase(source_audio_path) == os.path.normcase(new_audio_path):
             raise ValueError("New WAV path must differ from the source WAV path.")
-        if os.path.exists(new_audio_path):
+        if os.path.lexists(new_audio_path):
             raise FileExistsError(f"New WAV already exists: {new_audio_path}")
         source_filename = os.path.basename(source_audio_path)
         new_filename = os.path.basename(new_audio_path)
@@ -7161,9 +9830,10 @@ class ProToolsSession:
         if len(definitions) > 0xFFFFFFFF:
             raise OverflowError("New clip ID exceeds UInt32.")
         self._purge_dangling_audio_timeline_events(len(definitions))
-        for definition_id, definition in enumerate(definitions):
-            info = self._audio_clip_info_by_id(definition_id)
-            if definition_id != clip_id and info["name"] == new_clip_name:
+        self._check_new_audio_ids(len(definitions), 1)
+        for definition in definitions:
+            info = self._decode_audio_definition(definition)
+            if info["name"] == new_clip_name:
                 raise ValueError(
                     f"Clip name '{new_clip_name}' already exists in the session."
                 )
@@ -7174,109 +9844,17 @@ class ProToolsSession:
         ]
         if (
             len(source_name_blocks) != 1
-            or not source_name_blocks[0].items
+            or len(source_name_blocks[0].items) != 1
             or not isinstance(source_name_blocks[0].items[0], (bytes, bytearray))
         ):
             raise ValueError("Invalid source 0x2628 relink payload.")
         source_clip_payload = source_name_blocks[0].items[0]
-        source_clip_name_length = struct.unpack_from(
-            "<I", source_clip_payload, 0
-        )[0]
-        source_attributes = 4 + source_clip_name_length
         source_clip_info = self._decode_audio_clip_payload(source_clip_payload)
-        source_offset = source_clip_info["src_offset"]
-        if placement_start_samples < source_offset:
-            raise ValueError(
-                "Relink placement cannot precede the clip source offset."
-            )
-        new_media_time_reference = placement_start_samples - source_offset
-        patch_root_timestamps = False
-        virtual_embedded_reference = None
-        virtual_embedded_tail_offset = None
-        if (
-            source_attributes + 16 <= len(source_clip_payload)
-            and source_clip_payload[source_attributes:source_attributes + 5]
-            == b"\x00\x00\x30\x44\x00"
-        ):
-            source_timestamp_offset = source_attributes + 8
-            first_source_timestamp = struct.unpack_from(
-                "<I", source_clip_payload, source_timestamp_offset
-            )[0]
-            second_source_timestamp = struct.unpack_from(
-                "<I", source_clip_payload, source_timestamp_offset + 4
-            )[0]
-            if first_source_timestamp != second_source_timestamp:
-                raise ValueError("Invalid root-audio 0x2628 time-reference pair.")
-            patch_root_timestamps = True
-        else:
-            source_width_by_flags = {
-                0x0000: 0,
-                0x0001: 0,
-                0x2000: 2,
-                0x2001: 2,
-                0x3000: 3,
-                0x3001: 3,
-                0x4001: 4,
-            }
-            length_width_by_selector = {
-                0x10: 1,
-                0x20: 2,
-                0x30: 3,
-                0x40: 4,
-            }
-            source_flags = source_clip_info["flags"]
-            source_width = source_width_by_flags.get(source_flags)
-            width_selector = (
-                source_clip_payload[source_attributes + 2]
-                if source_attributes + 5 <= len(source_clip_payload)
-                else None
-            )
-            length_width = length_width_by_selector.get(width_selector)
-            expected_layout_marker = ((source_flags >> 8) & 0xF0) | 0x04
-            observed_premiere_virtual_layout = (
-                source_flags == 0x3001
-                and width_selector == 0x30
-                and source_clip_payload[source_attributes + 3] in (0x04, 0x84)
-                and source_clip_payload[source_attributes + 4] == 0x08
-            )
-            observed_rx_virtual_layout = (
-                source_flags == 0x3000
-                and width_selector == 0x20
-                and source_clip_payload[source_attributes + 3] == 0x44
-                and source_clip_payload[source_attributes + 4] == 0x08
-            )
-            if (
-                source_width is None
-                or length_width is None
-                or (
-                    source_clip_payload[source_attributes + 3]
-                    != expected_layout_marker
-                    and not observed_premiere_virtual_layout
-                    and not observed_rx_virtual_layout
-                )
-                or source_clip_payload[source_attributes + 4] != 0x08
-            ):
-                raise ValueError(
-                    "Relinking requires a verified root or production-virtual "
-                    "0x2628 layout."
-                )
-            embedded_reference_offset = (
-                source_attributes + 5 + source_width + length_width
-            )
-            if embedded_reference_offset + 4 > len(source_clip_payload):
-                raise ValueError(
-                    "Truncated production-virtual 0x2628 time reference."
-                )
-            virtual_embedded_reference = struct.unpack_from(
-                "<I", source_clip_payload, embedded_reference_offset
-            )[0]
-            virtual_embedded_tail_offset = (
-                embedded_reference_offset - source_attributes
-            )
-        _, (_, _, media_record) = self._validated_2629_fixed_records(
-            source_definition
+        virtual_embedded_tail_offset, virtual_embedded_reference = self._relink_reference_layout(
+            source_clip_payload, source_clip_info
         )
-        source_media_index = struct.unpack_from("<I", media_record, 96)[0]
+        patch_root_timestamps = virtual_embedded_tail_offset is None
+        source_media_index = self._relink_media_index(source_definition)
 
         catalog, media_entries, name_block, physical_names, name_insert = (
             self._validated_physical_audio_catalog()
@@ -7284,41 +9862,24 @@ class ProToolsSession:
         if source_media_index >= len(media_entries):
             raise ValueError("Clip media index is outside the 0x1004 catalog.")
         source_media_entry = media_entries[source_media_index]
-        source_media_detail_blocks = [
-            child for child in source_media_entry.items
-            if isinstance(child, PTBlock) and child.content_type == 0x2106
-        ]
-        if len(source_media_detail_blocks) != 1:
-            raise ValueError("Invalid source 0x2106 relink media template.")
-        source_detail_headers = [
-            item for item in source_media_detail_blocks[0].items
-            if isinstance(item, (bytes, bytearray)) and len(item) >= 142
-        ]
-        if len(source_detail_headers) != 1:
-            raise ValueError("Invalid source 0x2106 relink media template.")
-        source_detail_header = source_detail_headers[0]
+        new_media_entry = copy.deepcopy(source_media_entry)
+        self._wipe_offsets_recursive(new_media_entry)
+        media_info, media_info_payload, media_detail, header_index, tail_index = (
+            self._relink_media_template(new_media_entry)
+        )
+        source_detail_header = media_detail.items[header_index]
+        if not patch_root_timestamps and len(source_detail_header) not in (142, 151):
+            raise ValueError("Unsupported variable 0x2106 header for virtual relink media.")
+        counter_offsets = self._relink_catalog_counters(name_block, name_insert, len(media_entries))
         # A virtual 0x2628 may retain an application-specific embedded
         # reference.  The source WAV identity is instead authored by its
         # physical 0x1003/0x2106 entry, which uses the fixed tail geometry.
-        source_time_reference = struct.unpack_from(
-            "<I", source_detail_header, len(source_detail_header) - 51
-        )[0]
-        new_virtual_embedded_reference = None
-        if virtual_embedded_reference is not None:
-            if virtual_embedded_reference < source_time_reference:
-                raise ValueError(
-                    "Invalid production-virtual 0x2628 time reference."
-                )
-            virtual_reference_delta = (
-                virtual_embedded_reference - source_time_reference
+        source_time_reference, new_media_time_reference, new_virtual_embedded_reference = (
+            self._relink_time_references(
+                placement_start_samples, source_clip_info["src_offset"],
+                virtual_embedded_reference, source_detail_header,
             )
-            if virtual_reference_delta > 0xFFFFFFFF - new_media_time_reference:
-                raise OverflowError(
-                    "Virtual 0x2628 time reference exceeds UInt32."
-                )
-            new_virtual_embedded_reference = (
-                new_media_time_reference + virtual_reference_delta
-            )
+        )
         if physical_names[source_media_index].casefold() != source_filename.casefold():
             raise ValueError(
                 "source_audio_path does not match the clip's physical WAV entry."
@@ -7335,26 +9896,7 @@ class ProToolsSession:
         if len(new_filename_bytes) > 0xFFFFFFFF:
             raise ValueError("New physical WAV filename is too long.")
 
-        matching_events = []
-        for playlist, visible_track_name, events in self._validated_main_playlists():
-            if visible_track_name != track_name:
-                continue
-            for event in events:
-                payload_block = next(
-                    child for child in event.items
-                    if isinstance(child, PTBlock) and child.content_type == 0x104f
-                )
-                payload = payload_block.items[0]
-                if self._audio_timeline_event_kind(event, payload) != "audio":
-                    continue
-                event_clip_id = struct.unpack_from("<I", payload, 2)[0]
-                event_start = struct.unpack_from("<Q", payload, 7)[0]
-                if event_clip_id == clip_id and event_start == placement_start_samples:
-                    matching_events.append(payload_block)
-        if len(matching_events) != 1:
-            raise ValueError(
-                "Relink target must resolve exactly one placement on the requested track."
-            )
+        target_block = self._relink_target(track_name, clip_id, placement_start_samples)
 
         descriptor = None
         temporary_path = None
@@ -7373,45 +9915,14 @@ class ProToolsSession:
                 replacement_audio_path,
             )
 
-            new_media_entry = copy.deepcopy(source_media_entry)
-            self._wipe_offsets_recursive(new_media_entry)
             ordinal_payload = bytearray(new_media_entry.items[0])
             struct.pack_into("<I", ordinal_payload, 0, new_media_index + 1)
             new_media_entry.items[0] = ordinal_payload
 
-            media_info_blocks = [
-                child for child in new_media_entry.items
-                if isinstance(child, PTBlock) and child.content_type == 0x1001
-            ]
-            media_detail_blocks = [
-                child for child in new_media_entry.items
-                if isinstance(child, PTBlock) and child.content_type == 0x2106
-            ]
-            if len(media_info_blocks) != 1 or len(media_detail_blocks) != 1:
-                raise ValueError("Invalid 0x1003 relink media template.")
-            media_info = media_info_blocks[0]
-            media_info_payload = self._serialize_fixed_record_items(
-                media_info.items,
-                "Invalid item in a 0x1001 relink media identity.",
-            )
-            if len(media_info_payload) != 31:
-                raise ValueError("Invalid 0x1001 relink media identity.")
             media_info_payload[22:31] = identity["file_identifier"]
             media_info.items = [media_info_payload]
 
-            media_detail = media_detail_blocks[0]
-            detail_headers = [
-                (index, item) for index, item in enumerate(media_detail.items)
-                if isinstance(item, (bytes, bytearray)) and len(item) >= 142
-            ]
-            detail_tails = [
-                (index, item) for index, item in enumerate(media_detail.items)
-                if isinstance(item, (bytes, bytearray)) and len(item) == 58
-            ]
-            if len(detail_headers) != 1 or len(detail_tails) != 1:
-                raise ValueError("Invalid 0x2106 relink media template.")
-            header_index, detail_header = detail_headers[0]
-            detail_header = bytearray(detail_header)
+            detail_header = bytearray(source_detail_header)
             # The 0x2106 prefix may contain application metadata (Premiere
             # sessions observed at 169/173 bytes).  Its mutable tail retains
             # the same geometry as the native 142- and 151-byte variants.
@@ -7435,39 +9946,13 @@ class ProToolsSession:
             )
             detail_header[uuid_offset:uuid_offset + 16] = uuid.uuid4().bytes
             media_detail.items[header_index] = detail_header
-            tail_index, detail_tail = detail_tails[0]
-            detail_tail = bytearray(detail_tail)
+            detail_tail = bytearray(media_detail.items[tail_index])
             detail_tail[18:50] = identity["umid"][:32]
             media_detail.items[tail_index] = detail_tail
 
             name_payload = bytearray(name_block.items[0])
             record_suffix = bytes(name_payload[name_insert - 4:name_insert])
-            if record_suffix not in (b"EVAW", b"\x00" * 4):
-                raise ValueError("Invalid 0x103a WAV filename record suffix.")
-            top_count = struct.unpack_from("<I", name_payload, 0)[0]
-            nested_count = struct.unpack_from("<I", name_payload, 5)[0]
-            trailer_count_offsets = self._decode_1004_catalog_trailer(
-                name_payload, name_insert, new_media_index
-            )
-            trailer_depth = len(trailer_count_offsets)
-            if (
-                top_count != new_media_index + trailer_depth + 2
-                or nested_count != new_media_index + trailer_depth + 1
-            ):
-                raise ValueError("Inconsistent 0x103a relink counters.")
-            if (
-                top_count == 0xFFFFFFFF
-                or nested_count == 0xFFFFFFFF
-                or any(
-                    struct.unpack_from("<I", name_payload, offset)[0]
-                    == 0xFFFFFFFF
-                    for offset in trailer_count_offsets
-                )
-            ):
-                raise OverflowError("0x103a physical-filename count exceeds UInt32.")
-            struct.pack_into("<I", name_payload, 0, top_count + 1)
-            struct.pack_into("<I", name_payload, 5, nested_count + 1)
-            for offset in trailer_count_offsets:
+            for offset in counter_offsets:
                 trailer_count = struct.unpack_from("<I", name_payload, offset)[0]
                 struct.pack_into("<I", name_payload, offset, trailer_count + 1)
             filename_record = bytearray(b"\x02\x00\x00\x00\x00")
@@ -7499,7 +9984,7 @@ class ProToolsSession:
             new_definition.items[media_start:media_end] = [cloned_record]
 
             clip_identity = bytearray(clip_identity)
-            struct.pack_into("<I", clip_identity, 0, len(definitions))
+            struct.pack_into("<I", clip_identity, 0, new_media_index)
             clip_identity[23:39] = uuid.uuid4().bytes
             new_definition.items[identity_start:identity_end] = [clip_identity]
 
@@ -7557,11 +10042,11 @@ class ProToolsSession:
             )
             clip_list.items.insert(last_definition_position + 1, new_definition)
 
-            target_event_payload = bytearray(matching_events[0].items[0])
+            target_event_payload = bytearray(target_block.items[0])
             struct.pack_into("<I", target_event_payload, 2, len(definitions))
-            matching_events[0].items[0] = target_event_payload
+            target_block.items[0] = target_event_payload
 
-            os.replace(temporary_path, new_audio_path)
+            _publish_new_wave(temporary_path, new_audio_path)
             temporary_path = None
             return {
                 "clip_id": len(definitions),
@@ -7618,7 +10103,7 @@ class ProToolsSession:
         target_b1052, target_event, _, source_payload = placements[0]
         if len(source_payload) != 35:
             raise ValueError("Audio event 0x104f payload must be exactly 35 bytes.")
-        source_start = struct.unpack_from("<Q", source_payload, 7)[0]
+        source_start = self._event_anchor(source_payload)
         source_length = self._editable_audio_clip_info_by_id(clip_id)["length"]
         related_fades = self._fade_bindings_for_audio_placement(
             source_start, source_length, target_b1052, timeline_events
@@ -7659,7 +10144,7 @@ class ProToolsSession:
             event_payload = event_104f.items[0]
             if len(event_payload) < 15:
                 continue
-            event_timestamp = struct.unpack_from("<Q", event_payload, 7)[0]
+            event_timestamp = self._event_anchor(event_payload)
             if event_timestamp > new_samples:
                 insert_idx = i
                 break
@@ -7779,8 +10264,6 @@ class ProToolsSession:
         if offset + 17 > len(pl_orig):
             raise ValueError("Invalid root 0x2628 clip payload.")
         
-        # Pro Tools uses selector 0x30 for ordinary roots and 0x40 when the
-        # UInt32 length needs its fourth byte. Both keep the timestamps at +9.
         hdr = pl_orig[offset:offset+5]
         if hdr not in (
             b"\x00\x00\x30\x44\x00",
@@ -7791,10 +10274,13 @@ class ProToolsSession:
                 "Clip is already a split or has an unsupported root layout."
             )
             
-        orig_length = struct.unpack_from("<I", pl_orig, offset+5)[0]
-        orig_time_1 = bytes(pl_orig[offset+10:offset+13])
-        orig_time_2 = bytes(pl_orig[offset+14:offset+17])
-        
+        # In a UInt24 root the very next byte is already the low byte of
+        # the first timestamp; it need not be zero or frame-aligned.
+        length_width = hdr[2] >> 4
+        timestamps_at = offset + 5 + length_width
+        orig_length = int.from_bytes(pl_orig[offset + 5:timestamps_at], "little")
+        left_timestamps = struct.unpack_from("<II", pl_orig, timestamps_at)
+
         # 3. Find the track and event on the timeline
         track_maps = self._root_blocks(0x1054)
         if not track_maps:
@@ -7874,7 +10360,7 @@ class ProToolsSession:
                     continue
                 ev_clip_id = struct.unpack_from("<I", payload, 2)[0]
                 if ev_clip_id == orig_clip_id:
-                    ts = struct.unpack_from("<Q", payload, 7)[0]
+                    ts = self._event_anchor(payload)
                     if ts < cut_samples < ts + orig_length:
                         matching_events.append((i, ev, event_payloads[0], ts))
 
@@ -7884,7 +10370,6 @@ class ProToolsSession:
             raise ValueError("Multiple clip placements span the requested cut timecode.")
 
         orig_1050_idx, orig_1050, orig_104f, event_start_samples = matching_events[0]
-        orig_abs_ts = event_start_samples
         related_fades = self._fade_bindings_for_audio_placement(
             event_start_samples, orig_length, b1052
         )
@@ -7914,103 +10399,17 @@ class ProToolsSession:
         new_clip_name_01 = f"{clip_name}-{left_suffix:02d}"
         new_clip_name_02 = f"{clip_name}-{right_suffix:02d}"
         
-        # 4. Build Left Clip (-01)
-        import uuid
-        clip_01 = copy.deepcopy(orig_2629)
-        self._wipe_offsets_recursive(clip_01)
-        # Fix UUID
-        for i, item in enumerate(clip_01.items):
-            if isinstance(item, bytearray) and len(item) == 48:
-                new_ba = bytearray(item)
-                new_ba[22:38] = uuid.uuid4().bytes
-                clip_01.items[i] = bytes(new_ba)
-        # Fix 0x2628
-        b2628_01 = next(x for x in clip_01.items if isinstance(x, PTBlock) and x.content_type == 0x2628)
-        new_name_01 = new_clip_name_01.encode('utf-8')
-        pl_01 = bytearray()
-        pl_01.extend(struct.pack("<I", len(new_name_01)))
-        pl_01.extend(new_name_01)
-        pl_01.extend(b"\x01\x00\x30\x44\x08") # Header
-        # UInt32 field; the verified source-offset constraint currently keeps
-        # this left-fragment length within 24 bits.
-        pl_01.append(relative_cut_samples & 0xFF)
-        pl_01.append((relative_cut_samples >> 8) & 0xFF)
-        pl_01.append((relative_cut_samples >> 16) & 0xFF)
-        pl_01.append(0x00)
-        pl_01[-1] = (relative_cut_samples >> 24) & 0xFF
-        pl_01.extend(orig_time_1 + b"\x00")
-        pl_01.extend(orig_time_2 + b"\xff")
-        pl_01.extend(b"\xff\xff\xff\xff\xff\xff\xff\xfe") # 8 bytes padding
-        # The "rest" after padding must have metadata zeroed out for sub-clips.
-        # Parent's rest = pl_orig[offset+17:] contains UUID bytes that must NOT be copied.
-        # Build the correct rest: ff 00000000 ffff 0400 0400 + 18 zero bytes + ffffffff 0000
-        rest_01 = bytearray()
-        rest_01.extend(b"\xff\x00\x00\x00\x00\xff\xff\x04\x00\x04\x00")  # 11 bytes
-        rest_01.extend(b"\x00" * 21)  # 21 zero bytes (no UUID metadata for sub-clips)
-        rest_01.extend(b"\xff\xff\xff\xff\x00\x00")  # 6 bytes
-        pl_01.extend(rest_01)
-        b2628_01.items[0] = bytes(pl_01)
-        
-        # 4. Build Right Clip (-02)
-        clip_02 = copy.deepcopy(orig_2629)
-        self._wipe_offsets_recursive(clip_02)
-        for i, item in enumerate(clip_02.items):
-            if isinstance(item, bytearray) and len(item) == 48:
-                new_ba = bytearray(item)
-                new_ba[22:38] = uuid.uuid4().bytes
-                clip_02.items[i] = bytes(new_ba)
-        
-        b2628_02 = next(x for x in clip_02.items if isinstance(x, PTBlock) and x.content_type == 0x2628)
-        new_name_02 = new_clip_name_02.encode('utf-8')
-        pl_02 = bytearray()
-        pl_02.extend(struct.pack("<I", len(new_name_02)))
-        pl_02.extend(new_name_02)
-        right_length_width = 3 if rem_length <= 0xFFFFFF else 4
-        right_width_selector = b"\x30" if right_length_width == 3 else b"\x40"
-        pl_02.extend(b"\x01\x30" + right_width_selector + b"\x44\x08")
-        
-        # 24-bit offset
-        pl_02.append(relative_cut_samples & 0xFF)
-        pl_02.append((relative_cut_samples >> 8) & 0xFF)
-        pl_02.append((relative_cut_samples >> 16) & 0xFF)
-        
-        # Selector 0x30 carries a UInt24 length; selector 0x40 carries UInt32.
-        pl_02.extend(rem_length.to_bytes(right_length_width, "little"))
-        
-        # 32-bit TS1 and TS2 — these are TIMELINE ABSOLUTE timestamps,
-        # NOT internal clip offsets. Must use orig_abs_ts (from 0x104f) + relative_cut_samples.
-        pl_02.extend(b"\x00" * 8)  # placeholder for ts1/ts2, will be patched below
-        pl_02.extend(b"\xff\xff\xff\xff\xff\xff\xff\xff")  # 8 bytes ff padding
-        # Build the correct rest with zeroed metadata
-        rest_02 = bytearray()
-        rest_02.extend(b"\xfe\xff\x00\x00\x00\x00\xff\xff\x04\x00\x04\x00")  # 12 bytes
-        rest_02.extend(b"\x00" * 21)  # 21 zero bytes
-        rest_02.extend(b"\xff\xff\xff\xff\x00\x00")  # 6 bytes
-        pl_02.extend(rest_02)
-        b2628_02.items[0] = bytes(pl_02)
-        
-        # 5. Append to 0x262a
+        # 4. The fragments share the source media and the gain curve (in
+        # source coordinates). Only their Clip List IDs and UUIDs are new.
+        clip_01, clip_02 = self._virtual_clip_definitions(clips, orig_clip_id, [
+            (new_clip_name_01, 0, relative_cut_samples, left_timestamps),
+            (new_clip_name_02, relative_cut_samples, rem_length, (cut_samples, cut_samples)),
+        ])
+
+        # 5. Append to 0x262a.
         count_ba = bytearray(b262a.items[0])
-        old_count = struct.unpack_from("<I", count_ba, 0)[0]
-        
-        idx_01 = old_count
-        idx_02 = old_count + 1
-        
-        # Patch the new IDs into the 0x2629 payloads
-        for i, it in enumerate(clip_01.items):
-            if isinstance(it, (bytes, bytearray)) and len(it) >= 4:
-                p = bytearray(it)
-                struct.pack_into("<I", p, 0, idx_01)
-                clip_01.items[i] = p
-                break
-                
-        for i, it in enumerate(clip_02.items):
-            if isinstance(it, (bytes, bytearray)) and len(it) >= 4:
-                p = bytearray(it)
-                struct.pack_into("<I", p, 0, idx_02)
-                clip_02.items[i] = p
-                break
-        
+        old_count = declared_clips
+        idx_01, idx_02 = old_count, old_count + 1
         struct.pack_into("<I", count_ba, 0, old_count + 2)
         b262a.items[0] = count_ba
         last_clip_position = max(
@@ -8021,18 +10420,8 @@ class ProToolsSession:
         b262a.items.insert(last_clip_position + 2, clip_02)
         
         # 6. Update Timeline (0x1052)
-        # Variables b1052, orig_1050, orig_1050_idx, and orig_abs_ts were found in step 3.
-        
-        cut_abs_ts = orig_abs_ts + relative_cut_samples
-        
-        # Now patch clip -02's ts1/ts2 with the correct TIMELINE absolute timestamp
-        pl_02_patched = bytearray(b2628_02.items[0])
-        nlen_02 = struct.unpack_from("<I", pl_02_patched, 0)[0]
-        ts_offset = 4 + nlen_02 + 5 + 3 + right_length_width
-        struct.pack_into("<I", pl_02_patched, ts_offset, cut_abs_ts)
-        struct.pack_into("<I", pl_02_patched, ts_offset + 4, cut_abs_ts)
-        b2628_02.items[0] = bytes(pl_02_patched)
-            
+        cut_abs_ts = cut_samples
+
         # Create ev_02 as a deep copy with new clip ID and timestamp
         ev_02 = copy.deepcopy(orig_1050)
         self._wipe_offsets_recursive(ev_02)
@@ -8097,15 +10486,18 @@ class ProToolsSession:
 
     def _add_crossfade_impl(self, track_name, clip_name, cut_hh, cut_mm, cut_ss, cut_ff, fade_hh, fade_mm, fade_ss, fade_ff):
         """Splits a clip and injects a crossfade at the split point."""
-        # 1. Split the clip
-        _, _, idx_02, cut_abs_ts = self.split_clip(
+        # Split inside the public transaction. Both halves must provide
+        # the samples used by the centered transition (including odd lengths).
+        _, idx_01, idx_02, cut_abs_ts = self.split_clip(
             track_name, clip_name, cut_hh, cut_mm, cut_ss, cut_ff
         )
-        
         engine = TimecodeEngine(self.sample_rate, self.frame_rate_enum)
         fade_samples = engine.duration_to_samples(fade_hh, fade_mm, fade_ss, fade_ff)
         half_fade = fade_samples // 2
-        
+        if (self._audio_clip_info_by_id(idx_01)["length"] < half_fade
+                or self._audio_clip_info_by_id(idx_02)["length"] < fade_samples - half_fade):
+            raise ValueError("Centered crossfade extends beyond the original clip.")
+
         # 2. Geometry (0x262f)
         b2630, geometries = self._validated_fade_geometry_list()
         count_ba = bytearray(b2630.items[0])
@@ -8140,27 +10532,14 @@ class ProToolsSession:
             raise ValueError(f"Track name '{track_name}' is ambiguous.")
         b1052 = matching_tracks[0]
                         
-        # Find insertion point (just before ev_02)
-        ev_idx = -1
-        for i, ev in enumerate(b1052.items):
-            if isinstance(ev, PTBlock) and ev.content_type == 0x1050:
-                b104f = next((x for x in ev.items if isinstance(x, PTBlock) and x.content_type == 0x104f), None)
-                if b104f:
-                    p = b104f.items[0]
-                    cid = struct.unpack_from("<I", p, 2)[0]
-                    if cid == idx_02:
-                        ev_idx = i
-                        break
+        # A Clip Group macro or fade may have the same numeric ID.
+        right = self._unique_fade_edge(b1052, self._validated_main_timeline_events(),
+                                       idx_02, "start", cut_abs_ts)
+        right_104f = right["block"]
+        ev_idx = b1052.items.index(right["event"])
 
-        if ev_idx < 0:
-            raise ValueError("Could not locate the right-hand split event for the crossfade.")
-                        
         # Pro Tools marks both the fade and the right-hand audio event as
         # linked at byte +33. The fade itself is active (mute byte +0 = 0).
-        right_104f = next(
-            item for item in b1052.items[ev_idx].items
-            if isinstance(item, PTBlock) and item.content_type == 0x104f
-        )
         right_payload = bytearray(right_104f.items[0])
         right_payload[33] = 0x01
         right_104f.items[0] = right_payload
@@ -8261,12 +10640,12 @@ class ProToolsSession:
         for playlist, event, _, payload in timeline_events:
             if playlist is not b1052:
                 continue
+            event_start = self._event_anchor(payload)
             if self._audio_timeline_event_kind(event, payload) != "audio":
                 continue
             event_clip_id = struct.unpack_from("<I", payload, 2)[0]
             if event_clip_id != clip_id:
                 continue
-            event_start = struct.unpack_from("<Q", payload, 7)[0]
             event_end = event_start + clip_length
             target_in_instance = (
                 event_start <= target_samples < event_end
@@ -8296,14 +10675,16 @@ class ProToolsSession:
             timeline_events
         )
         for entry, _, geometry in existing_fade_bindings:
-            if (entry[0] is b1052 and len(geometry.items[0]) == 32
+            if (entry[0] is b1052 and len(geometry.items[0]) in (32, 33, 36)
                     and struct.unpack_from("<Q", entry[3], 7)[0]
                     in (event_start, event_end)):
                 raise NotImplementedError(
-                    "Editing audio attached to a compact 32-byte crossfade "
+                    f"Editing audio attached to a compact {len(geometry.items[0])}-byte crossfade "
                     "is not verified."
                 )
-        expected_geometry_lengths = (22,) if fade_type == "in" else (26, 27, 29)
+        self._unique_fade_edge(b1052, timeline_events, clip_id,
+                               "start" if fade_type == "in" else "end", target_samples)
+        expected_geometry_lengths = (22, 23) if fade_type == "in" else (26, 27, 29)
         if any(
             entry[0] is b1052
             and struct.unpack_from("<Q", entry[3], 7)[0] == target_samples
@@ -8401,20 +10782,16 @@ class ProToolsSession:
 
         return new_geometry_id
 
-    def _validated_clip_gain_dictionary(self):
-        """Read bounded static/observed three-/four-node records; no magic scan.
-
-        Return the live block, raw payload and record offsets/bytes. Envelope
-        records are validated solely for preservation, not editing. Unknown
-        record profiles are refused, including unverified other node counts.
-        """
+    def _validated_clip_gain_dictionary(self, *, reading=False):
+        """Read bounded native static/envelope records, without magic scanning."""
         roots = self._root_blocks(0x2637)
         if not roots:
             raise ValueError("No Clip Gain dictionary (0x2637) found in session.")
         if len(roots) != 1:
             raise ValueError("Ambiguous session: multiple root 0x2637 Clip Gain dictionaries.")
         block = roots[0]
-        if (len(block.items) != 1 or not isinstance(block.items[0], (bytes, bytearray))
+        if (block.block_type != 1 or len(block.items) != 1
+                or not isinstance(block.items[0], (bytes, bytearray))
                 or len(block.items[0]) < 4):
             raise ValueError("Invalid 0x2637 Clip Gain payload.")
         raw = bytes(block.items[0])
@@ -8423,11 +10800,6 @@ class ProToolsSession:
             raise ValueError("Inconsistent 0x2637 point count or truncated records.")
         records = []
         offset = 4
-        static_header = bytes.fromhex("0146010016000000000001000000040000000000000000000000")
-        envelope_profiles = {
-            0x26: (3, "three", bytes.fromhex("01460100260000000000030000000400020000000000")),
-            0x2e: (4, "four", bytes.fromhex("014601002e0000000000040000000400030000000000")),
-        }
         for index in range(count):
             if len(raw) - offset < 8 or raw[offset:offset + 4] != b"\x01\x46\x01\x00":
                 raise ValueError("Invalid 0x2637 record header at index %d." % index)
@@ -8437,16 +10809,28 @@ class ProToolsSession:
                 raise ValueError("Truncated 0x2637 record at index %d." % index)
             record = raw[offset:end]
             if size == 0x16:
-                if record[:26] != static_header or not math.isfinite(struct.unpack_from("<f", record, 26)[0]):
+                # Some native static points have nonzero metadata at +18.
+                # The only node is still at +22 (zero), with its scalar at
+                # +26. Do not interpret the metadata or generalize to curves.
+                if (record[:18] != _STATIC_GAIN_HEADER[:18]
+                        or (not reading and record[18:22] != bytes(4))
+                        or record[22:26] != bytes(4)
+                        or not math.isfinite(struct.unpack_from("<f", record, 26)[0])):
                     raise ValueError("Invalid static Clip Gain record at index %d." % index)
-            elif size in envelope_profiles:
-                node_count, label, envelope_header = envelope_profiles[size]
+            elif size > 0x16 and (size - 0x16) % 8 == 0:
+                node_count = 1 + (size - 0x16) // 8
+                if node_count > 65536:
+                    raise ValueError("Clip Gain segment count exceeds UInt16.")
+                envelope_header = struct.pack(
+                    "<4sI2xIHHI", b"\x01\x46\x01\x00", size,
+                    node_count, 4, node_count - 1, 0,
+                )
                 if record[:22] != envelope_header:
-                    raise ValueError("Invalid %s-node Clip Gain envelope at index %d." % (label, index))
+                    raise ValueError("Invalid Clip Gain envelope header at index %d." % index)
                 nodes = [struct.unpack_from("<If", record, 22 + 8 * i) for i in range(node_count)]
                 if (nodes[0][0] != 0 or any(not math.isfinite(value) for _, value in nodes)
                         or any(nodes[i][0] <= nodes[i - 1][0] for i in range(1, node_count))):
-                    raise ValueError("Invalid %s-node Clip Gain nodes at index %d." % (label, index))
+                    raise ValueError("Invalid Clip Gain nodes at index %d." % index)
             else:
                 raise NotImplementedError("Unsupported Clip Gain record size 0x%x." % size)
             records.append((offset, record))
@@ -8455,14 +10839,230 @@ class ProToolsSession:
             raise ValueError("Inconsistent 0x2637 point count or trailing bytes.")
         return block, raw, records
 
-    def set_clip_gain(self, clip_name, float_gain_db):
+    def _clip_gain_link(self, definition, clip_id, *, allow_compact=False, legacy_ids=None):
+        """Locate a gain index from the field widths, never from UUID bytes."""
+        blocks = [b for b in definition.items
+                  if isinstance(b, PTBlock) and b.content_type == 0x2628]
+        legacy = legacy_ids is not None and definition.block_type == 6
+        if (len(blocks) != 1
+                or (legacy and blocks[0].block_type != 2)
+                or (not legacy and (definition.block_type != 11
+                    or blocks[0].block_type not in ((4, 5) if allow_compact else (4,))))
+                or len(blocks[0].items) != 1
+                or not isinstance(blocks[0].items[0], (bytes, bytearray))):
+            raise ValueError("Invalid Clip Gain definition payload.")
+        payload = blocks[0].items[0]
+        info = self._decode_audio_clip_payload(payload, block_type=blocks[0].block_type)
+        a = 4 + struct.unpack_from("<I", payload)[0]
+        length_sync, refs, extra = payload[a + 2:a + 5]
+        # The -6 index belongs to the fixed 39-byte suffix of type 4.
+        # Verify the boundary from the front, not by testing whether
+        # some bytes in a UUID or truncated tail look like a valid index.
+        suffix = (a + 5 + (info["flags"] >> 12)
+                  + (length_sync >> 4) + (length_sync & 15)
+                  + (refs >> 4) + (refs & 15) + extra)
+        if legacy:
+            # In this read-only profile the entire dictionary is empty.
+            # There is no final UInt16 after -1. Never edit using -6.
+            tail = payload[suffix:]
+            key = bytes(tail[20:32])
+            if (len(tail) != 37 or length_sync not in (0x20, 0x30)
+                    or refs not in (0, 0x33, 0x44) or extra not in (0, 8)
+                    or tail[:20] != bytes.fromhex("feff00000000ffff04000400") + bytes(8)
+                    or (key != bytes(12) and key not in legacy_ids)
+                    or tail[32:] != b"\0\xff\xff\xff\xff"):
+                raise ValueError(f"Unverified legacy Clip Gain link for clip ID {clip_id}.")
+            return blocks[0], payload, -1
+        if blocks[0].block_type == 5:
+            # The compact definition has an extra identity after the
+            # terminator. Verify it against the separate 48-byte record.
+            (_, _, identity), (_, _, media) = self._validated_2629_fixed_records(definition)
+            if (info["flags"] or refs or extra or len(payload) != suffix + 55
+                    or payload[suffix:suffix + 33] != bytes.fromhex("feff00000000ffff04000400") + bytes(21)
+                    or payload[suffix + 37:suffix + 39] != bytes(2)
+                    or identity[22] != 0xff or identity[:4] != media[96:100]
+                    or not any(identity[23:39]) or identity[23:39] != payload[-16:]):
+                raise ValueError(f"Unverified compact Clip Gain identity for clip ID {clip_id}.")
+        elif (extra not in (0, 8) or len(payload) != suffix + 39
+                or payload[suffix:suffix + 2] != b"\xfe\xff"
+                or payload[-2:] != b"\x00\x00"):
+            raise ValueError(f"Unverified Clip Gain index layout for clip ID {clip_id}.")
+        index = struct.unpack_from("<i", payload, suffix + 33)[0]
+        return blocks[0], payload, index
+
+    def _validated_clip_gain_links(self, record_count, *, reading=False):
+        """Validate all per-definition references before a targeted read/write."""
+        roots = self._root_blocks(0x262a)
+        if len(roots) != 1 or roots[0].block_type != 1:
+            raise ValueError("A unique audio Clip List is required for Clip Gain.")
+        definitions = [b for b in roots[0].items
+                       if isinstance(b, PTBlock) and b.content_type == 0x2629]
+        if (not roots[0].items or not isinstance(roots[0].items[0], (bytes, bytearray))
+                or len(roots[0].items[0]) < 4
+                or struct.unpack_from("<I", roots[0].items[0])[0] != len(definitions)):
+            raise ValueError("Invalid audio Clip List count for Clip Gain.")
+        legacy_ids = None
+        if definitions and all(d.block_type == 6 for d in definitions):
+            if not reading or record_count:
+                raise NotImplementedError("Legacy Clip Gain requires an empty dictionary and is read-only.")
+            mixer = _Mixer(self)
+            legacy_ids = set()
+            for _, _, owner in mixer._tracks(None):
+                identity = mixer._child(mixer._child(owner, 0x102d), 0x2619)
+                legacy_ids.add(bytes(identity.items[-1][4:16]))
+        links = []
+        for clip_id, definition in enumerate(definitions):
+            link = self._clip_gain_link(definition, clip_id, allow_compact=True, legacy_ids=legacy_ids)
+            index = link[2]
+            if index != -1 and not 0 <= index < record_count:
+                raise ValueError(f"Clip ID {clip_id} references invalid Clip Gain index {index}.")
+            links.append(link)
+        return links
+
+    def _gain_clip_id(self, clip_name, clip_id):
+        if clip_id is None:
+            return self._resolve_unique_clip_id(clip_name)
+        if isinstance(clip_id, bool) or not isinstance(clip_id, int):
+            raise TypeError("Clip Gain clip_id must be an integer.")
+        if not isinstance(clip_name, str) or not clip_name:
+            raise ValueError("clip_name must be a non-empty string.")
+        if self._audio_clip_info_by_id(clip_id)["name"] != clip_name:
+            raise ValueError("Clip Gain clip_id does not match the supplied clip name.")
+        return clip_id
+
+    def get_clip_gain_automation(self, clip_name, *, clip_id=None):
+        """Return source-relative ``{source_sample, db}`` nodes for a definition.
+
+        Nodes do not move when a placement moves or its source head is trimmed.
+        A missing gain record means an implicit constant 0 dB at source sample 0.
+        Values are native float32 dB, not inferred display limits/sentinels.
+        Pass the matching zero-based Audio clip_id to disambiguate a name.
+        """
+        clip_id = self._gain_clip_id(clip_name, clip_id)
+        _, _, records = self._validated_clip_gain_dictionary(reading=True)
+        links = self._validated_clip_gain_links(len(records), reading=True)
+        index = links[clip_id][2]
+        if index == -1:
+            return [{"source_sample": 0, "db": 0.0}]
+        record = records[index][1]
+        count = struct.unpack_from("<I", record, 10)[0]
+        return [{"source_sample": sample, "db": value}
+                for sample, value in (struct.unpack_from("<If", record, 22 + 8 * i)
+                                      for i in range(count))]
+
+    def set_clip_gain_automation(self, clip_name, nodes, *, clip_id=None):
+        """Replace source-relative nodes; clone shared records before editing.
+
+        Accept ``(source_sample, db)`` pairs or the dictionaries returned by
+        get_clip_gain_automation(). First sample must be 0; later samples must
+        strictly increase. Only finite float32 values are accepted; no guessed
+        -infinity sentinel or display clamp is introduced. A supplied clip_id
+        must match the name. Save separately.
+        """
+        clip_id = self._gain_clip_id(clip_name, clip_id)
+        self._editable_audio_clip_info_by_id(clip_id)
+        if self.is_bigendian:
+            raise NotImplementedError("Clip Gain editing requires little-endian PTX.")
+        normalized = []
+        for item in nodes:
+            if isinstance(item, Mapping):
+                if set(item) != {"source_sample", "db"}:
+                    raise ValueError("Clip Gain nodes require source_sample and db.")
+                sample, value = item["source_sample"], item["db"]
+            else:
+                if isinstance(item, (str, bytes, bytearray)):
+                    raise TypeError("Clip Gain nodes must be pairs or mappings.")
+                sample, value = item
+            if isinstance(sample, bool) or not isinstance(sample, int):
+                raise TypeError("Clip Gain source samples must be integers.")
+            if not 0 <= sample <= 0xffffffff:
+                raise ValueError("Clip Gain source samples must fit UInt32.")
+            if isinstance(value, bool):
+                raise TypeError("Clip Gain dB must be a finite number.")
+            value = float(value)
+            if not math.isfinite(value):
+                raise ValueError("Clip Gain dB must be finite.")
+            try:
+                encoded_value = struct.pack("<f", value)
+            except (OverflowError, struct.error) as exc:
+                raise ValueError("Clip Gain dB must fit finite Float32.") from exc
+            if not math.isfinite(struct.unpack("<f", encoded_value)[0]):
+                raise ValueError("Clip Gain dB must fit finite Float32.")
+            if normalized and sample <= normalized[-1][0]:
+                raise ValueError("Clip Gain source samples must strictly increase.")
+            normalized.append((sample, encoded_value))
+            if len(normalized) > 65536:
+                raise ValueError("Clip Gain supports at most 65536 nodes per record.")
+        if not normalized or normalized[0][0] != 0:
+            raise ValueError("Clip Gain nodes must begin at source sample 0.")
+        count = len(normalized)
+        size = 0x16 + 8 * (count - 1)
+        record = struct.pack("<4sI2xIHHI", b"\x01\x46\x01\x00", size,
+                             count, 4, count - 1, 0)
+        record += b"".join(struct.pack("<I", sample) + value
+                           for sample, value in normalized)
+        return self._replace_clip_gain_record(clip_id, record, static_only=False)
+
+    def _replace_clip_gain_record(self, clip_id, record, *, static_only):
+        """Validate both sides of every link before replacing or cloning a record."""
+        block, raw, records = self._validated_clip_gain_dictionary(reading=True)
+        if not isinstance(block.items, list):
+            raise ValueError("Clip Gain dictionary must use the editable native profile.")
+        links = self._validated_clip_gain_links(len(records))
+        target, payload, index = links[clip_id]
+        if not isinstance(target.items, list):
+            raise ValueError("Clip Gain definition must be editable.")
+        # Some static records retain a nonzero field at +18 after trimming.
+        # Do not reconstruct it or let an unrelated record suppress all
+        # edits. Require a source reference and the observed bound on every
+        # linked region; reject unreferenced or contradictory metadata.
+        opaque = {i: struct.unpack_from("<I", data, 18)[0]
+                  for i, (_, data) in enumerate(records) if data[18:22] != bytes(4)}
+        if opaque:
+            verified = set()
+            for region, raw_clip, gain_id in links:
+                if gain_id not in opaque:
+                    continue
+                info = self._decode_audio_clip_payload(raw_clip, block_type=region.block_type)
+                if opaque[gain_id] > info["src_offset"]:
+                    raise ValueError("Unverified static Clip Gain metadata for this source offset.")
+                verified.add(gain_id)
+            if len(verified) != len(opaque):
+                raise ValueError("Unreferenced static Clip Gain metadata.")
+            if index in opaque:
+                if len(record) != 30:
+                    raise NotImplementedError("Cannot discard static Clip Gain metadata for an envelope.")
+                record = records[index][1][:26] + record[26:]
+        if static_only and index != -1 and len(records[index][1]) != 30:
+            raise NotImplementedError("Editing a Clip Gain envelope is not supported.")
+        if index != -1 and records[index][1] == record:
+            return index
+        shared = index != -1 and sum(link[2] == index for link in links) > 1
+        if index == -1 or shared:
+            new_index = len(records)
+            if new_index > 0x7fffffff:
+                raise OverflowError("Clip Gain index exceeds Int32.")
+            updated = struct.pack("<I", new_index + 1) + raw[4:] + record
+        else:
+            new_index = index
+            offset, old_record = records[index]
+            updated = raw[:offset] + record + raw[offset + len(old_record):]
+        if len(updated) > 0xffffffff - 2:
+            raise OverflowError("Clip Gain dictionary exceeds PTX block size.")
+        clip_payload = bytearray(payload)
+        struct.pack_into("<i", clip_payload, -22 if target.block_type == 5 else -6, new_index)
+        block.items[0] = bytearray(updated)
+        target.items[0] = clip_payload
+        return new_index
+
+    def set_clip_gain(self, clip_name, float_gain_db, *, clip_id=None):
         """Set one uniquely identified clip's static gain without shared writes.
 
-        Unreleased mixed dictionaries: existing unshared/shared static targets
-        and first-gain appends are validated by Pro Tools opening/native saves.
-        Observed three-/four-node envelopes are preserved, never edited.
-        Three-node preservation is also validated by a modified-output native save.
-        Modern UUID index tails are not supported in this profile.
+        Existing unshared/shared static targets and first-gain appends have
+        native validation. Structurally verified envelopes are preserved here,
+        never edited; use set_clip_gain_automation() explicitly for a curve.
+        Compact regions require a matching identity after the index.
+        The optional zero-based Audio clip_id must match the name.
         """
         negative_infinity_value = struct.unpack(
             "<f", bytes.fromhex("f41a91c3")
@@ -8487,74 +11087,12 @@ class ProToolsSession:
         except OverflowError as exc:
             raise ValueError("Clip Gain exceeds the Float32 range.") from exc
 
-        target_clip_id = self._resolve_unique_clip_id(clip_name)
+        target_clip_id = self._gain_clip_id(clip_name, clip_id)
         self._editable_audio_clip_info_by_id(target_clip_id)
-        b262a = self._root_blocks(0x262a)[0]
-        definitions = [
-            child for child in b262a.items
-            if isinstance(child, PTBlock) and child.content_type == 0x2629
-        ]
-
-        clip_gain_entries = []
-        for clip_id, definition in enumerate(definitions):
-            b2628 = next(
-                child for child in definition.items
-                if isinstance(child, PTBlock) and child.content_type == 0x2628
-            )
-            payload = b2628.items[0]
-            if len(payload) < 6:
-                raise ValueError(
-                    f"Clip ID {clip_id} payload is too short for a Clip Gain index."
-                )
-            automation_index = struct.unpack_from("<i", payload, len(payload) - 6)[0]
-            clip_gain_entries.append((b2628, payload, automation_index))
-
-        b2637, raw_gain, records = self._validated_clip_gain_dictionary()
-        current_payload = bytearray(raw_gain)
-        num_points = len(records)
-
-        for clip_id, (_, _, automation_index) in enumerate(clip_gain_entries):
-            if automation_index != -1 and not 0 <= automation_index < num_points:
-                raise ValueError(
-                    f"Clip ID {clip_id} references invalid Clip Gain index "
-                    f"{automation_index}."
-                )
-
-        target_b2628, target_payload, automation_index = clip_gain_entries[
-            target_clip_id
-        ]
-        clip_payload = bytearray(target_payload)
-
-        shared = sum(index == automation_index for _, _, index in clip_gain_entries) > 1
-        if automation_index != -1 and len(records[automation_index][1]) != 30:
-            raise NotImplementedError("Editing a Clip Gain envelope is not supported.")
-        if automation_index == -1:
-            point_meta = bytes.fromhex("0146010016000000000001000000040000000000000000000000")
-            if num_points > 0x7FFFFFFF:
-                raise OverflowError("Clip Gain point index exceeds signed Int32.")
-            automation_index = num_points
-            current_payload.extend(point_meta + float_bytes)
-            struct.pack_into("<I", current_payload, 0, num_points + 1)
-            struct.pack_into("<i", clip_payload, len(clip_payload) - 6, automation_index)
-        elif shared:
-            # Different clip definitions must not change together merely because
-            # they share one global point index. Clone the complete 30-byte point
-            # and relink only the requested clip.
-            if num_points > 0x7FFFFFFF:
-                raise OverflowError("Clip Gain point index exceeds signed Int32.")
-            point_offset = records[automation_index][0]
-            cloned_point = bytearray(current_payload[point_offset:point_offset + 30])
-            cloned_point[26:30] = float_bytes
-            automation_index = num_points
-            current_payload.extend(cloned_point)
-            struct.pack_into("<I", current_payload, 0, num_points + 1)
-            struct.pack_into("<i", clip_payload, len(clip_payload) - 6, automation_index)
-        else:
-            value_offset = records[automation_index][0] + 26
-            current_payload[value_offset:value_offset + 4] = float_bytes
-
-        b2637.items[0] = current_payload
-        target_b2628.items[0] = clip_payload
+        if self.is_bigendian:
+            raise NotImplementedError("Clip Gain editing requires little-endian PTX.")
+        record = _STATIC_GAIN_HEADER + float_bytes
+        automation_index = self._replace_clip_gain_record(target_clip_id, record, static_only=True)
 
         logger.info(
             "Applied Clip Gain of %s dB to clip %r; automation index %d.",
@@ -9041,7 +11579,7 @@ class ProToolsSession:
         count = struct.unpack_from("<I", payload, 10)[0]
         if (count == 0 or len(payload) != 24 + count * 6
                 or struct.unpack_from("<I", payload, 4)[0] != len(payload) - 10):
-            fail("size or node count")
+            fail("payload size or node count")
         if (payload[14:16] != b"\x02\x00" or payload[20:22] != bytes(2)
                 or struct.unpack_from("<I", payload, 16)[0] != count - 1):
             fail("flags or segment count")
@@ -9131,6 +11669,11 @@ class ProToolsSession:
         merged.update(incoming)
         if not merged:
             raise ValueError("At least one volume node is required for replacement.")
+        count = self._write_volume_nodes(lane, merged)
+        return [(index, count)]
+
+    def _write_volume_nodes(self, lane, merged):
+        """Serialize the already validated nonempty sample -> deci-dB map."""
         ordered = sorted(merged.items())
         count = len(ordered)
         if count > (0xffffffff - 26) // 6:
@@ -9142,10 +11685,9 @@ class ProToolsSession:
                   + struct.pack("<I", count - 1) + current[20:22])
         body = header + b"".join(struct.pack("<Ih", sample, value) for sample, value in ordered) + current[-2:]
         self._decode_verified_mono_volume_payload(body)
-        result = [(index, count)]
         if body != current:
             lane.items[0] = body
-        return result
+        return count
 
     def add_volume_node(self, track_name, hh, mm, ss, ff, db_value):
         if not isinstance(track_name, str):
@@ -9175,9 +11717,23 @@ class ProToolsSession:
         if target_val < -32768 or target_val > 32767:
             raise ValueError("Volume automation value exceeds signed Int16 deci-dB.")
 
-        all_261c = []
-        for r in self._content_root_items():
-            all_261c.extend(r.get_all_blocks(0x261c) if isinstance(r, PTBlock) else [])
+        visible_names = [name for _, name, _ in self._validated_main_playlists()]
+        if self._root_blocks(0x2624):
+            if visible_names and track_name not in visible_names:
+                raise ValueError("Track not found in the named Audio playlists.")
+            lane = _Mixer(self).audio_volume_lane(track_name)
+        else:
+            lane = self._legacy_direct_volume_lane(track_name, visible_names)
+        if (lane.block_type != 1 or len(lane.items) != 1
+                or not isinstance(lane.items[0], (bytes, bytearray))):
+            raise ValueError("Invalid 0x260a Volume lane.")
+        nodes = dict(self._decode_verified_mono_volume_payload(lane.items[0]))
+        nodes[target_samples] = target_val
+        return self._write_volume_nodes(lane, nodes)
+
+    def _legacy_direct_volume_lane(self, track_name, visible_names):
+        """The old direct layout has no current mixer identity catalog."""
+        all_261c = self._root_blocks(0x261c)
 
         internal_names = []
         for b261c in all_261c:
@@ -9203,8 +11759,6 @@ class ProToolsSession:
 
         # The public name is the 0x1052 timeline name. It must take precedence
         # over stale 0x2619 names retained after track renames.
-        visible_playlists = self._validated_main_playlists()
-        visible_names = [name for _, name, _ in visible_playlists]
         matching_visible = [
             index for index, name in enumerate(visible_names)
             if name == track_name
@@ -9236,86 +11790,12 @@ class ProToolsSession:
         b260ds = target_261c.get_all_blocks(0x260d)
         if len(b260ds) != 1:
             raise ValueError("A track must contain one unambiguous 0x260d container.")
-        direct_260a = [
-            child for child in b260ds[0].items
-            if isinstance(child, PTBlock) and child.content_type == 0x260a
-        ]
-        if not direct_260a:
-            raise ValueError(f"Track '{track_name}' has no direct volume 0x260a playlist.")
-        found_260a = direct_260a[0]
-
-        # Parse existing 260a payload
-        if len(found_260a.items) != 1 or not isinstance(found_260a.items[0], (bytes, bytearray)):
-            raise ValueError("Invalid 260a payload format.")
-
-        payload = found_260a.items[0]
-        if len(payload) < 24:
-            raise ValueError("260a payload too short.")
-
-        magic = payload[0:4]
-        if magic != b"\x01\x46\x01\x00":
-            raise ValueError("Invalid 0x260a volume automation identifier.")
-        declared_payload_size = struct.unpack_from("<I", payload, 4)[0]
-        if declared_payload_size != len(payload) - 10:
-            raise ValueError(
-                "Inconsistent 0x260a payload size: "
-                f"declared={declared_payload_size}, actual={len(payload) - 10}."
-            )
-        if payload[8:10] != b"\x00\x00" or payload[-2:] != b"\x00\x00":
-            raise ValueError("Invalid 0x260a fixed padding or terminator.")
-        n_nodes = struct.unpack_from("<I", payload, 10)[0]
-        flags = bytearray(payload[14:22])
-        expected_length = 24 + (n_nodes * 6)
-        if len(payload) != expected_length:
-            raise ValueError(
-                f"Inconsistent 0x260a node count: declared={n_nodes}, "
-                f"payload_length={len(payload)}."
-            )
-        declared_segments = struct.unpack_from("<I", flags, 2)[0]
-        expected_segments = max(0, n_nodes - 1)
-        if declared_segments != expected_segments:
-            raise ValueError(
-                f"Inconsistent 0x260a segment count: declared={declared_segments}, "
-                f"expected={expected_segments}."
-            )
-
-        nodes = []
-        for i in range(n_nodes):
-            offset = 22 + (i * 6)
-            ts = struct.unpack_from("<I", payload, offset)[0]
-            val = struct.unpack_from("<h", payload, offset + 4)[0]
-            if nodes and ts <= nodes[-1][0]:
-                raise ValueError("0x260a volume nodes must have unique increasing timestamps.")
-            nodes.append((ts, val))
-
-        # Insert new node or update existing
-        nodes = [n for n in nodes if n[0] != target_samples] # Remove if exact ts exists
-        nodes.append((target_samples, target_val))
-        nodes.sort(key=lambda x: x[0])
-
-        # Update segment count in flags (bytes 2-5 of the 8-byte flag block)
-        if len(nodes) > 1:
-            struct.pack_into("<I", flags, 2, len(nodes) - 1)
-        else:
-            struct.pack_into("<I", flags, 2, 0)
-            
-        # Rebuild payload
-        new_payload = bytearray()
-        new_payload.extend(magic)
-        new_payload.extend(struct.pack("<I", len(nodes) * 6 + 14))
-        new_payload.extend(b"\x00\x00")
-        new_payload.extend(struct.pack("<I", len(nodes)))
-        new_payload.extend(flags)
-
-        for ts, val in nodes:
-            new_payload.extend(struct.pack("<I", ts))
-            new_payload.extend(struct.pack("<h", val))
-
-        # The automation payload always ends with exactly 2 null bytes, regardless of length
-        new_payload.extend(b"\x00\x00")
-
-        found_260a.items[0] = new_payload
-        return len(nodes)
+        state = b260ds[0]
+        lanes = [item for item in state.items
+                 if isinstance(item, PTBlock) and item.content_type == 0x260a]
+        if state not in target_261c.items or len(lanes) != 1:
+            raise ValueError("Expected one direct legacy Volume lane in 0x260d.")
+        return lanes[0]
 
     def _wipe_offsets_recursive(self, node):
         if isinstance(node, PTBlock):
@@ -9359,12 +11839,13 @@ class ProToolsSession:
 
     def _decode_0002_records(self, payload):
         """
-        Parse the structured records inside block 0x0002.
-        Each record has an 8-byte prefix (00 00 00 01 04 00 01 00) followed by
-        a 32-bit LE pointer to a block's absolute offset in the file and a
-        3-byte zero suffix. The complete record is exactly 15 bytes.
-        Returns a list of (prefix_start, pointer_offset_in_payload) tuples.
+        Return the old scalar view (prefix_start, pointer_offset_in_payload).
+        Native record headers start three bytes after this virtual prefix.
+        Never use this scalar view to relocate or edit a native group.
         """
+        native = _PointerTable.parse(payload)
+        if native is not None:
+            return native.single
         PREFIX = bytes.fromhex("0000000104000100")
         records = []
         pos = 0
@@ -9378,7 +11859,10 @@ class ProToolsSession:
         return records
 
     def _validate_0002_record_layout(self, payload):
-        """Validate every standard record and its preceding big-endian count."""
+        """Return scalar references after native or isolated-record validation."""
+        native = _PointerTable.parse(payload)
+        if native is not None:
+            return native.single
         records = self._decode_0002_records(payload)
         record_size = 15
         starts = [start for start, _ in records]
@@ -9428,245 +11912,6 @@ class ProToolsSession:
             payload.extend(item)
         return payload
 
-    def _capture_0002_track_deletion_metadata(self, b0002, removed_block_types):
-        """Capture verified native 0x0002 mirrors removed by ``delete_tracks``.
-
-        Native empty Audio templates duplicate the track topology in three raw
-        0x0002 structures which the general block tree cannot represent:
-        a 0x251a pointer list, 45-byte 0x251a entries and 67-byte 0x261c
-        entries.  The entries contain normal pointer records, so their exact
-        source positions must be captured before relocation and then removed
-        as whole native records.  Any unfamiliar layout is rejected instead
-        of producing a PTX that Pro Tools could misread.
-        """
-        if self.is_bigendian:
-            raise ValueError("Track deletion requires a little-endian 0x0002 layout.")
-        tracked_types = {0x251A, 0x261C}
-        if not any(content_type in tracked_types for content_type in removed_block_types.values()):
-            return None
-
-        payload = self._raw_0002_payload(b0002)
-        records = dict(self._validate_0002_record_layout(bytes(payload)))
-        block_types = dict(removed_block_types)
-
-        def visit(node):
-            if not isinstance(node, PTBlock):
-                return
-            if node.original_offset:
-                previous = block_types.get(node.original_offset)
-                if previous is not None and previous != node.content_type:
-                    raise ValueError("Ambiguous original PTBlock offset while deleting tracks.")
-                block_types[node.original_offset] = node.content_type
-            for child in node.items:
-                visit(child)
-
-        for root in self.root_items:
-            visit(root)
-
-        roots_2519 = self._root_blocks(0x2519)
-        roots_2624 = self._root_blocks(0x2624)
-        if len(roots_2519) != 1 or len(roots_2624) != 1:
-            raise ValueError("Unsupported 0x0002 track-deletion root layout.")
-        root_2519 = roots_2519[0].original_offset
-        root_2624 = roots_2624[0].original_offset
-        if not root_2519 or not root_2624:
-            raise ValueError("Track deletion requires native original root offsets.")
-
-        def u32(position):
-            if position < 0 or position + 4 > len(payload):
-                raise ValueError("Truncated 0x0002 track-deletion metadata.")
-            return struct.unpack_from("<I", payload, position)[0]
-
-        def find_groups(child_type, parent_offset, record_offset, target_offset, size):
-            prefix = struct.pack("<H", child_type) + struct.pack("<I", parent_offset)
-            result = []
-            for start in range(0, len(payload) - size + 1):
-                if payload[start] != 1 or bytes(payload[start + 5:start + 11]) != prefix:
-                    continue
-                ordinal = u32(start + 1)
-                record_start = start + record_offset
-                pointer_position = records.get(record_start)
-                if pointer_position is None:
-                    raise ValueError("Unsupported 0x0002 track-deletion group record.")
-                target = u32(pointer_position)
-                if block_types.get(target) != target_offset:
-                    raise ValueError("Unsupported 0x0002 track-deletion group target.")
-                result.append((start, ordinal, target, record_start))
-            if not result:
-                raise ValueError("Missing 0x0002 track-deletion metadata groups.")
-            result.sort()
-            if [ordinal for _, ordinal, _, _ in result] != list(range(1, len(result) + 1)):
-                raise ValueError("Non-native 0x0002 track-deletion group ordinals.")
-            return result
-
-        # A second display entry carries its 0x251a target in the normal
-        # record at +17.  A configuration entry carries its 0x261c target in
-        # the direct raw pointer at +18 and its normal child record at +39.
-        display_groups = find_groups(0x251A, root_2519, 17, 0x251A, 45)
-        slot_groups = find_groups(0x261C, root_2624, 39, 0x2627, 67)
-        track_count = len(display_groups)
-        if len(slot_groups) != track_count:
-            raise ValueError("Inconsistent 0x0002 track-deletion group counts.")
-        for start, ordinal, _, record_start in slot_groups:
-            if block_types.get(u32(start + 18)) != 0x261C:
-                raise ValueError("Unsupported 0x261c raw metadata target.")
-            if block_types.get(u32(start + 29)) != 0x261B:
-                raise ValueError("Unsupported 0x261c child metadata target.")
-            if record_start not in records:
-                raise ValueError("Missing 0x261c child pointer record.")
-
-        # First display mirror: `01 1c <UInt16BE count> 00` followed by
-        # exactly one 32-bit pointer to each first 0x251a record.
-        pointer_lists = []
-        for start in range(5, len(payload) - 3):
-            if bytes(payload[start - 5:start - 3]) != b"\x01\x1c":
-                continue
-            if payload[start - 1] != 0:
-                continue
-            count = struct.unpack_from(">H", payload, start - 3)[0]
-            if count != track_count or start + count * 4 > len(payload):
-                continue
-            targets = [u32(start + index * 4) for index in range(count)]
-            if all(block_types.get(target) == 0x251A for target in targets):
-                pointer_lists.append((start, targets))
-        if len(pointer_lists) != 1:
-            raise ValueError("Unsupported 0x251a pointer-list layout.")
-        pointer_list_start, pointer_list_targets = pointer_lists[0]
-        pointer_list_length_position = pointer_list_start - 4
-        if payload[pointer_list_length_position] != track_count * 4:
-            raise ValueError("Unsupported 0x251a pointer-list byte length.")
-
-        removed_display_ordinals = {
-            ordinal
-            for _, ordinal, target, _ in display_groups
-            if target in removed_block_types
-        }
-        removed_slot_ordinals = {
-            ordinal
-            for start, ordinal, _, _ in slot_groups
-            if u32(start + 18) in removed_block_types
-        }
-        removed_list_ordinals = {
-            index + 1
-            for index, target in enumerate(pointer_list_targets)
-            if target in removed_block_types
-        }
-        if (
-            not removed_display_ordinals
-            or removed_display_ordinals != removed_slot_ordinals
-            or removed_display_ordinals != removed_list_ordinals
-        ):
-            raise ValueError("Inconsistent 0x0002 deleted-track mirrors.")
-        removed_count = len(removed_display_ordinals)
-
-        # Six 0x251b metadata counters retain their entries but compact their
-        # common count. This exact six-entry profile is what Pro Tools writes
-        # for the verified seven-track blank template.
-        count_positions = []
-        marker = struct.pack("<H", 0x251B) + struct.pack("<I", root_2519)
-        for start in range(0, len(payload) - 11):
-            if (
-                payload[start] == 1
-                and u32(start + 1) == track_count
-                and bytes(payload[start + 5:start + 11]) == marker
-            ):
-                count_positions.append(start + 1)
-        if len(count_positions) != track_count - 1:
-            raise ValueError("Unsupported 0x251b track-count mirror layout.")
-
-        # One adjacent 0x2716 record uses the same compact track count.
-        group_2716_marker = struct.pack("<H", 0x2716) + struct.pack("<I", root_2519)
-        count_2716_positions = [
-            start + 1
-            for start in range(0, len(payload) - 11)
-            if (
-                payload[start] == 1
-                and u32(start + 1) == track_count
-                and bytes(payload[start + 5:start + 11]) == group_2716_marker
-            )
-        ]
-        if len(count_2716_positions) != 1:
-            raise ValueError("Unsupported 0x2716 track-count mirror layout.")
-
-        declared_count = struct.unpack_from(">H", payload, 0)[0]
-        # This UInt16 is stored in the file's big-endian pointer-table
-        # framing, but the native track tally occupies its high byte: aa00
-        # becomes a800 for one deletion and a600 for two.
-        top_level_delta = 0x0200 * removed_count
-        if declared_count < top_level_delta:
-            raise ValueError("Invalid 0x0002 top-level track-deletion count.")
-
-        spans = []
-        record_starts = set()
-        for start, ordinal, _, record_start in display_groups:
-            if ordinal in removed_display_ordinals:
-                spans.append((start, start + 45))
-                record_starts.add(record_start)
-        for start, ordinal, _, record_start in slot_groups:
-            if ordinal in removed_display_ordinals:
-                spans.append((start, start + 67))
-                record_starts.add(record_start)
-        for ordinal in sorted(removed_display_ordinals, reverse=True):
-            start = pointer_list_start + (ordinal - 1) * 4
-            spans.append((start, start + 4))
-
-        ordinal_patches = []
-        for groups in (display_groups, slot_groups):
-            new_ordinal = 0
-            for start, ordinal, _, _ in groups:
-                if ordinal in removed_display_ordinals:
-                    continue
-                new_ordinal += 1
-                ordinal_patches.append((start + 1, new_ordinal))
-
-        last_slot_tail_position = None
-        if track_count in removed_display_ordinals:
-            last_kept_slot = next(
-                start
-                for start, ordinal, _, _ in reversed(slot_groups)
-                if ordinal not in removed_display_ordinals
-            )
-            tail = bytes(payload[last_kept_slot + 54:last_kept_slot + 67])
-            if tail != b"\x00\x00\x00\x04\x00\x00\x00\x24\x26\xff\xff\xff\xff":
-                raise ValueError("Unsupported final 0x261c track-deletion tail.")
-            last_slot_tail_position = last_kept_slot + 54
-
-        return {
-            "spans": spans,
-            "embedded_record_starts": record_starts,
-            "ordinal_patches": ordinal_patches,
-            "count_positions": count_positions,
-            "count_2716_positions": count_2716_positions,
-            "new_track_count": track_count - removed_count,
-            "top_level_count": declared_count - top_level_delta,
-            "pointer_list_count_position": pointer_list_start - 3,
-            "pointer_list_length_position": pointer_list_length_position,
-            "last_slot_tail_position": last_slot_tail_position,
-        }
-
-    def _apply_0002_track_deletion_metadata(self, b0002, metadata):
-        """Patch native raw 0x0002 counters before its captured spans shrink."""
-        if metadata is None:
-            return
-        payload = self._raw_0002_payload(b0002)
-        struct.pack_into(">H", payload, 0, metadata["top_level_count"])
-        struct.pack_into(">H", payload, metadata["pointer_list_count_position"], metadata["new_track_count"])
-        payload[metadata["pointer_list_length_position"]] = (
-            metadata["new_track_count"] * 4
-        )
-        for position in metadata["count_positions"]:
-            struct.pack_into("<I", payload, position, metadata["new_track_count"])
-        for position in metadata["count_2716_positions"]:
-            struct.pack_into("<I", payload, position, metadata["new_track_count"])
-        for position, ordinal in metadata["ordinal_patches"]:
-            struct.pack_into("<I", payload, position, ordinal)
-        if metadata["last_slot_tail_position"] is not None:
-            payload[
-                metadata["last_slot_tail_position"]:
-                metadata["last_slot_tail_position"] + 13
-            ] = b"\x00\x00\x00\x01\x00\x00\x00\x2a\x26\xff\xff\xff\xff"
-        b0002.items = [payload]
-
     def _purge_0002_records(
         self, b0002, removed_offsets, is_bigendian, record_starts=None,
         metadata_spans=None,
@@ -9688,6 +11933,8 @@ class ProToolsSession:
         fmt = ">I" if is_bigendian else "<I"
         payload = self._raw_0002_payload(b0002)
 
+        if _PointerTable.parse(payload) is not None:
+            raise ValueError("Use native 0x0002 group rebuilding before relocation.")
         records = self._decode_0002_records(payload)
         if not records:
             b0002.items = [payload]
@@ -9786,9 +12033,8 @@ class ProToolsSession:
         """
         Relocate every 32-bit block offset stored in the 0x0002 payload.
 
-        Besides the standard 15-byte pointer records, 0x0002 metadata contains
-        additional absolute block offsets. All occurrences whose old value is
-        an actual PTBlock offset in global_mapping must move with that block.
+        Native tables use only their decoded paths and vectors. The older
+        metadata convention below applies to isolated scalar records only.
 
         The parser deliberately keeps this payload flat. Reassemble every raw
         bytes/bytearray segment before patching, then normalize it to one
@@ -9797,6 +12043,11 @@ class ProToolsSession:
         fmt = ">I" if is_bigendian else "<I"
         payload = self._raw_0002_payload(b0002)
 
+        native = _PointerTable.parse(payload)
+        if native is not None:
+            patched = native.relocate(payload, global_mapping)
+            b0002.items = [payload]
+            return patched
         original_payload = bytes(payload)
         records = self._decode_0002_records(original_payload)
         pointer_positions = {ptr_pos for _, ptr_pos in records}
@@ -9946,56 +12197,33 @@ class ProToolsSession:
 
         b0002, block_0002_idx = self._validate_save_structure()
 
-        # Capture stale standard-record positions *before* relocation. A live
-        # block can move onto an old removed absolute offset; deciding from
-        # relocated values would then purge a valid unrelated record.
-        removed = getattr(self, '_removed_offsets', [])
-        stale_record_starts = None
-        track_deletion_metadata = None
-        if removed:
-            original_0002_payload = self._raw_0002_payload(b0002)
-            pointer_format = ">I" if self.is_bigendian else "<I"
-            removed_set = set(removed)
-            stale_record_starts = {
-                start
-                for start, pointer_position in self._validate_0002_record_layout(
-                    bytes(original_0002_payload)
-                )
-                if struct.unpack_from(
-                    pointer_format, original_0002_payload, pointer_position
-                )[0] in removed_set
-            }
-            track_deletion_metadata = self._capture_0002_track_deletion_metadata(
-                b0002, getattr(self, '_removed_block_types', {})
-            )
-            if track_deletion_metadata is not None and not track_deletion_metadata[
-                "embedded_record_starts"
-            ].issubset(stale_record_starts):
-                raise ValueError("Inconsistent 0x0002 embedded track-deletion records.")
-
-        # Pass 2: Rebuild pointer values before shrinking ``0x0002``. Pointer
-        # records are removed only after relocation: otherwise newly adjacent
-        # metadata bytes can form a false overlapping UInt32 offset.
-        self._rebuild_0002(b0002, global_mapping, self.is_bigendian)
-        if removed:
-            self._apply_0002_track_deletion_metadata(
-                b0002, track_deletion_metadata
-            )
-            purged = self._purge_0002_records(
-                b0002,
-                removed,
-                self.is_bigendian,
-                record_starts=stale_record_starts,
-                metadata_spans=(
-                    track_deletion_metadata["spans"]
-                    if track_deletion_metadata is not None else None
-                ),
-            )
-            if purged:
-                logger.info(
-                    "Purged %d stale 0x0002 record(s) for deleted block(s).",
-                    purged,
-                )
+        # Pass 2: read addresses from the original table. A live block can
+        # move onto an old removed offset; a relocated number cannot identify
+        # a removed target. Never scan counters or path keys as addresses.
+        removed = set(getattr(self, "_removed_offsets", ()))
+        types = getattr(self, "_removed_block_types", {})
+        raw_table = self._raw_0002_payload(b0002)
+        native = _PointerTable.parse(raw_table)
+        if native is not None:
+            if removed:
+                roots = {kind: self._root_blocks(kind) for kind in (0x2519, 0x2624)}
+                raw_table = native.rebuild(raw_table, global_mapping, removed, types, roots)
+                native = _PointerTable(raw_table)
+            else:
+                native.relocate(raw_table, global_mapping)
+            valid_offsets = set(global_mapping.values())
+            if any(struct.unpack_from("<I", raw_table, pos)[0] not in valid_offsets
+                   for pos in native.targets):
+                raise ValueError("Unresolved 0x0002 pointer after relocation.")
+            b0002.items = [raw_table]
+        else:
+            if any(t in (0x251a, 0x261c) for t in types.values()):
+                raise ValueError("Track deletion requires a structured native 0x0002 table.")
+            stale = {start for start, pos in self._validate_0002_record_layout(raw_table)
+                     if struct.unpack_from("<I", raw_table, pos)[0] in removed}
+            self._rebuild_0002(b0002, global_mapping, self.is_bigendian)
+            if removed:
+                self._purge_0002_records(b0002, removed, self.is_bigendian, record_starts=stale)
 
         # Pass 3: Fix the 0x0001 block's pointer to 0x0002.
         # 0x0001 is a special 11-byte block: unlike normal non-empty blocks it
@@ -10035,6 +12263,9 @@ class ProToolsSession:
         for block_bytes in out_blocks:
             out_data.extend(block_bytes)
 
+        if getattr(self, "_damaged_pointer_table", False) and out_data != self.data:
+            raise ValueError("Damaged initial 0x0002 path: only an unchanged copy is safe.")
+
         import tempfile
 
         destination = os.path.abspath(out_path)
@@ -10071,10 +12302,58 @@ class ProToolsSession:
                 except FileNotFoundError:
                     pass
 
-    def create_subclip(self, orig_clip_id, new_name, src_offset, length):
-        """Create one validated virtual clip definition."""
+    def _virtual_clip_definitions(self, clips, clip_id, fragments):
+        """Prepare clones without touching the source, media or gain dictionary."""
         import uuid
 
+        self._check_new_audio_ids(len(clips), len(fragments))
+        source = clips[clip_id]
+        _, _, gain_index = self._clip_gain_link(source, clip_id)
+        if gain_index != -1:
+            _, _, records = self._validated_clip_gain_dictionary(reading=True)
+            if not 0 <= gain_index < len(records):
+                raise ValueError(f"Clip ID {clip_id} references invalid Clip Gain index {gain_index}.")
+        (i, j, original), (k, m, media) = self._validated_2629_fixed_records(source)
+        if original[22] != 0xff or original[:4] != media[96:100]:
+            raise ValueError("Invalid 0x2629 sub-clip identity or media reference.")
+        used = {bytes(x[23:39]) for d in clips for x in d.items
+                if isinstance(x, (bytes, bytearray)) and len(x) == 48}
+        used.add(bytes(original[23:39]))
+        result = []
+        for name, offset, length, timestamps in fragments:
+            try:
+                encoded = name.encode("utf-8")
+            except UnicodeEncodeError as exc:
+                raise ValueError("new_name must be valid UTF-8.") from exc
+            sw = 0 if not offset else (3 if offset <= 0xffffff else 4)
+            lw = 3 if length <= 0xffffff else 4
+            payload = (
+                struct.pack("<I", len(encoded)) + encoded
+                + bytes((1, sw << 4, lw << 4, 0x44, 8))
+                + offset.to_bytes(sw, "little") + length.to_bytes(lw, "little")
+                + struct.pack("<II", *timestamps) + b"\xff" * 8
+                + b"\xfe\xff\x00\x00\x00\x00\xff\xff\x04\x00\x04\x00"
+                + bytes(21) + struct.pack("<iH", gain_index, 0)
+            )
+            fresh = uuid.uuid4().bytes
+            if fresh in used or not any(fresh):
+                raise ValueError("A generated sub-clip UUID is invalid or already exists.")
+            used.add(fresh)
+            identity = bytearray(original)
+            identity[23:39] = fresh
+            clone = copy.deepcopy(source)
+            self._wipe_offsets_recursive(clone)
+            clone.items[k:m] = [bytes(media)]
+            clone.items[i:j] = [bytes(identity)]
+            clone.items[i - 1].items[0] = payload
+            result.append(clone)
+        return result
+
+    def create_subclip(self, orig_clip_id, new_name, src_offset, length):
+        """Create a virtual definition retaining source media and Clip Gain."""
+        return self._create_subclip(orig_clip_id, new_name, src_offset, length, (0, 0))
+
+    def _create_subclip(self, orig_clip_id, new_name, src_offset, length, timestamps):
         if isinstance(orig_clip_id, bool) or not isinstance(orig_clip_id, int):
             raise TypeError("orig_clip_id must be an integer.")
         if not isinstance(new_name, str) or not new_name:
@@ -10123,70 +12402,14 @@ class ProToolsSession:
 
         self._editable_audio_clip_info_by_id(orig_clip_id)
 
-        existing_names = {
-            self._audio_clip_info_by_id(clip_id)["name"]
-            for clip_id in range(len(clips))
-        }
+        existing_names = {self._decode_audio_definition(d)["name"] for d in clips}
         if new_name in existing_names:
             raise ValueError(f"Clip name '{new_name}' already exists.")
 
-        orig_2629 = clips[orig_clip_id]
-        payload_blocks = [
-            item for item in orig_2629.items
-            if isinstance(item, PTBlock) and item.content_type == 0x2628
-        ]
-        identity_positions = [
-            index for index, item in enumerate(orig_2629.items)
-            if isinstance(item, (bytes, bytearray)) and len(item) == 48
-        ]
-        if len(payload_blocks) != 1 or len(identity_positions) != 1:
-            raise ValueError("Invalid 0x2629 sub-clip template structure.")
         new_clip_id = len(clips)
-
-        new_clip = copy.deepcopy(orig_2629)
-        self._wipe_offsets_recursive(new_clip)
-        identity_index = identity_positions[0]
-        identity_payload = bytearray(new_clip.items[identity_index])
-        struct.pack_into("<I", identity_payload, 0, new_clip_id)
-        identity_payload[22:38] = uuid.uuid4().bytes
-        new_clip.items[identity_index] = bytes(identity_payload)
-
-        b2628 = next(x for x in new_clip.items if isinstance(x, PTBlock) and x.content_type == 0x2628)
-        try:
-            new_name_enc = new_name.encode("utf-8")
-        except UnicodeEncodeError as exc:
-            raise ValueError("new_name must be valid UTF-8.") from exc
-        pl = bytearray()
-        pl.extend(struct.pack("<I", len(new_name_enc)))
-        pl.extend(new_name_enc)
-
-        if src_offset > 0:
-            source_width = 3 if src_offset <= 0x00FFFFFF else 4
-            length_width = 3 if length <= 0x00FFFFFF else 4
-            source_flag = b"\x30" if source_width == 3 else b"\x40"
-            length_selector = b"\x30" if length_width == 3 else b"\x40"
-            pl.extend(b"\x01" + source_flag + length_selector + b"\x44\x08")
-            pl.extend(src_offset.to_bytes(source_width, "little"))
-            pl.extend(length.to_bytes(length_width, "little"))
-            pl.extend(b"\x00" * 8)
-            pl.extend(b"\xff\xff\xff\xff\xff\xff\xff\xff")
-            rest = bytearray()
-            rest.extend(b"\xfe\xff\x00\x00\x00\x00\xff\xff\x04\x00\x04\x00")
-            rest.extend(b"\x00" * 21)
-            rest.extend(b"\xff\xff\xff\xff\x00\x00")
-            pl.extend(rest)
-        else:
-            pl.extend(b"\x01\x00\x30\x44\x08")
-            pl.extend(struct.pack("<I", length))
-            pl.extend(b"\x00" * 8)
-            pl.extend(b"\xff\xff\xff\xff\xff\xff\xff\xfe")
-            rest = bytearray()
-            rest.extend(b"\xff\x00\x00\x00\x00\xff\xff\x04\x00\x04\x00")
-            rest.extend(b"\x00" * 21)
-            rest.extend(b"\xff\xff\xff\xff\x00\x00")
-            pl.extend(rest)
-
-        b2628.items[0] = bytes(pl)
+        new_clip, = self._virtual_clip_definitions(clips, orig_clip_id, [
+            (new_name, src_offset, length, timestamps),
+        ])
 
         last_clip_idx = len(b262a.items) - 1
         for idx in range(len(b262a.items) - 1, -1, -1):
@@ -10250,12 +12473,12 @@ class ProToolsSession:
                 or not isinstance(event_block.items, list)):
             raise ValueError("Unsupported in-place trim audio event profile.")
         info = self._editable_audio_clip_info_by_id(clip_id)
-        start = struct.unpack_from("<Q", event_payload, 7)[0]
+        start = self._event_anchor(event_payload)
         end = start + info["length"]
         if not start < cut_samples < end:
             raise ValueError("In-place trim cut must lie strictly inside the clip.")
         self._validated_fade_geometry_bindings(entries)
-        if any(entry[0] is playlist and entry[3][15] == 1 for entry in entries):
+        if any(pl is playlist and self._is_fade_event(e, r) for pl, e, _, r in entries):
             raise NotImplementedError("In-place trim on a playlist containing fades is not verified.")
         definitions = [item for item in self._root_blocks(0x262a)[0].items
                        if isinstance(item, PTBlock) and item.content_type == 0x2629]
@@ -10353,25 +12576,28 @@ class ProToolsSession:
                 or bytes(event.items[1]) != b"\x00\x01\x01"):
             raise ValueError("Unsupported region-retention event profile.")
         info = self._editable_audio_clip_info_by_id(clip_id)
-        old_start = struct.unpack_from("<Q", event_payload, 7)[0]
+        old_start = self._event_anchor(event_payload)
         old_end = old_start + info["length"]
         if not 0 <= old_start < old_end <= 0xffffffff:
             raise ValueError("Unsupported region-retention placement bounds.")
         if any(start < old_start or end > old_end for start, end in normalized):
             raise ValueError("Every retained region must lie inside the original clip.")
         self._validated_fade_geometry_bindings(entries)
-        if any(entry[0] is playlist and entry[3][15] == 1 for entry in entries):
+        if any(pl is playlist and self._is_fade_event(e, r) for pl, e, _, r in entries):
             raise NotImplementedError("Keeping regions on a playlist containing fades is not verified.")
+        clip_list = self._root_blocks(0x262a)[0]
+        definitions = [x for x in clip_list.items if isinstance(x, PTBlock) and x.content_type == 0x2629]
         for entry in entries:
             if (entry[0] is playlist and entry[1] is not event
                     and self._audio_timeline_event_kind(entry[1], entry[3]) == "audio"):
-                other_info = self._audio_clip_info_by_id(struct.unpack_from("<I", entry[3], 2)[0])
+                other_id = struct.unpack_from("<I", entry[3], 2)[0]
+                if other_id >= len(definitions):
+                    raise ValueError(f"Unknown clip ID {other_id}.")
+                other_info = self._decode_audio_definition(definitions[other_id])
                 other_start = self._audio_placement_start(entry[3], other_info)
                 other_length = other_info["length"]
                 if other_start < old_end and old_start < other_start + other_length:
                     raise ValueError("Keeping regions does not support overlapping audio placements.")
-        clip_list = self._root_blocks(0x262a)[0]
-        definitions = [x for x in clip_list.items if isinstance(x, PTBlock) and x.content_type == 0x2629]
         if (not isinstance(clip_list.items, list) or len(clip_list.items) != len(definitions) + 1
                 or not isinstance(clip_list.items[0], (bytes, bytearray)) or len(clip_list.items[0]) != 4
                 or any(x is not y for x, y in zip(clip_list.items[1:], definitions))):
@@ -10399,18 +12625,18 @@ class ProToolsSession:
         if (len(payload) != timestamps + 8 + len(tail) or bytes(payload[timestamps + 8:]) != tail
                 or struct.unpack_from("<II", payload, timestamps) != (old_start, old_start)):
             raise ValueError("Keeping regions requires the exact no-gain tail and defined unshifted timestamps.")
-        if (bytes(identity[:23]) != bytes.fromhex("0000000000000000803f0000803f0000000000000000ff")
+        if (identity[:4] != link[96:100]
+                or bytes(identity[4:23]) != bytes.fromhex("00000000803f0000803f0000000000000000ff")
                 or bytes(identity[39:]) != bytes(9)
                 or opaque.to_bytes()[0] != bytes.fromhex("5a01001e00000003445a000014000000001000000000000000000000000000000000000000")
                 or bytes(link[:87]) != bytes.fromhex("000001007f4d644368756e01004f0000004d644e4c4203001600000000000000000000000b00000000000000010001000000000000004d64455301000f0000004d6454454c01000400000000000000000000002a000000")
                 or link[95] != 1 or bytes(link[100:]) != bytes(4)):
             raise ValueError("Unsupported region-retention identity or media-link profile.")
         names = [clip_name] + [f"{clip_name}#{start}" for start, _ in normalized[1:]]
-        existing_names = {self._audio_clip_info_by_id(i)["name"] for i in range(len(definitions))}
+        existing_names = {self._decode_audio_definition(d)["name"] for d in definitions}
         if any(name in existing_names for name in names[1:]):
             raise ValueError("A generated region name already exists.")
-        if len(definitions) + len(normalized) - 1 > 0xffffffff:
-            raise OverflowError("Region-retention clip count exceeds UInt32.")
+        self._check_new_audio_ids(len(definitions), len(normalized) - 1)
         header = playlist.items[0]
         name_length = struct.unpack_from("<I", header, 0)[0]
         counter_offset = 4 + name_length
@@ -10511,7 +12737,7 @@ class ProToolsSession:
             playlist, _, b104f, source_payload = placements[0]
             if len(source_payload) != 35:
                 raise ValueError("Audio event 0x104f payload must be exactly 35 bytes.")
-            start_samples = struct.unpack_from("<Q", source_payload, 7)[0]
+            start_samples = self._event_anchor(source_payload)
             related_fades = self._fade_bindings_for_audio_placement(
                 start_samples, clip_info["length"], playlist, timeline_events
             )
@@ -10530,10 +12756,7 @@ class ProToolsSession:
                 item for item in clip_root.items
                 if isinstance(item, PTBlock) and item.content_type == 0x2629
             ]
-            existing_names = {
-                self._audio_clip_info_by_id(index)["name"]
-                for index in range(len(definitions))
-            }
+            existing_names = {self._decode_audio_definition(d)["name"] for d in definitions}
             suffix = "tS" if trim_start else "tE"
             base_name = f"{clip_name}-{suffix}"
             new_name = base_name
@@ -10542,45 +12765,29 @@ class ProToolsSession:
                 new_name = f"{base_name}-{sequence:02d}"
                 sequence += 1
 
-            new_clip_id = self.create_subclip(
-                clip_id, new_name, new_source_offset, new_length
+            if trim_start:
+                new_start_samples = start_samples + amount_samples
+                if new_start_samples > 0xFFFFFFFF:
+                    raise ValueError("Trim start timestamp exceeds the UInt32 0x2628 range.")
+                timestamps = (new_start_samples, new_start_samples)
+            else:
+                # A tail edit does not move the source start. Keep both
+                # UInt32 fields independently (including a user sentinel).
+                # A single reference or opaque variable field is not a pair.
+                timestamps = (0, 0)
+                _, payload, _ = self._clip_gain_link(definitions[clip_id], clip_id)
+                a = 4 + struct.unpack_from("<I", payload)[0]
+                if payload[a + 3] == 0x44:
+                    t = a + 5 + (clip_info["flags"] >> 12) + (payload[a + 2] >> 4)
+                    timestamps = struct.unpack_from("<II", payload, t)
+
+            new_clip_id = self._create_subclip(
+                clip_id, new_name, new_source_offset, new_length, timestamps
             )
             updated_payload = bytearray(source_payload)
             struct.pack_into("<I", updated_payload, 2, new_clip_id)
             if trim_start:
-                new_start_samples = start_samples + amount_samples
-                if new_start_samples > 0xFFFFFFFF:
-                    raise ValueError(
-                        "Trim start timestamp exceeds the UInt32 0x2628 range."
-                    )
-                new_definitions = [
-                    item for item in clip_root.items
-                    if isinstance(item, PTBlock) and item.content_type == 0x2629
-                ]
-                new_definition = new_definitions[new_clip_id]
-                new_b2628 = next(
-                    item for item in new_definition.items
-                    if isinstance(item, PTBlock) and item.content_type == 0x2628
-                )
-                new_clip_payload = bytearray(new_b2628.items[0])
-                new_name_length = struct.unpack_from("<I", new_clip_payload, 0)[0]
-                attribute_offset = 4 + new_name_length
-                flags = struct.unpack_from("<H", new_clip_payload, attribute_offset)[0]
-                source_width = 4 if flags == 0x4001 else 3
-                length_width = (
-                    4 if new_clip_payload[attribute_offset + 2] == 0x40 else 3
-                )
-                timestamp_offset = (
-                    attribute_offset + 5 + source_width + length_width
-                )
-                struct.pack_into(
-                    "<II", new_clip_payload, timestamp_offset,
-                    new_start_samples, new_start_samples,
-                )
-                new_b2628.items[0] = bytes(new_clip_payload)
-                struct.pack_into(
-                    "<Q", updated_payload, 7, new_start_samples
-                )
+                struct.pack_into("<Q", updated_payload, 7, new_start_samples)
             b104f.items[0] = bytes(updated_payload)
             direction = "start" if trim_start else "end"
             logger.info(

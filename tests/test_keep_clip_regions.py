@@ -33,6 +33,28 @@ def session():
 
 
 class KeepClipRegionsTests(unittest.TestCase):
+    def test_nonzero_physical_index_is_preserved_in_both_records(self):
+        s = session()
+        root = s._root_blocks(0x262a)[0]
+        original = root.items[1]
+        index = struct.pack("<I", 256)
+        original.items[1] = index + original.items[1][4:]
+        original.items[3] = original.items[3][:96] + index + bytes(4)
+        self.assertEqual(s.keep_clip_regions('TAKE', [(1000000, 1048000), (1144000, 1192000)]), 2)
+        for fragment in root.items[1:]:
+            self.assertEqual(fragment.items[1][:4], index)
+            self.assertEqual(fragment.items[3][96:100], index)
+        self.assertNotEqual(original.items[1][23:39], root.items[2].items[1][23:39])
+
+    def test_disagreeing_media_index_cannot_be_propagated(self):
+        s = session()
+        d = s._root_blocks(0x262a)[0].items[1]
+        d.items[3] = d.items[3][:96] + struct.pack("<I", 1) + bytes(4)
+        before = snapshot(s)
+        with self.assertRaisesRegex(ValueError, "identity or media-link"):
+            s.keep_clip_regions('TAKE', [(1000000, 1048000), (1144000, 1192000)])
+        self.assertEqual(snapshot(s), before)
+
     def test_unsorted_regions_use_original_source_origin_and_preserve_first_id(self):
         s = session()
         original = s._root_blocks(0x262a)[0].items[1]

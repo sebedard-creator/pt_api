@@ -76,6 +76,91 @@ def nodes(volume):
 
 
 class VolumeAutomationTests(unittest.TestCase):
+    def test_ambiguous_sibling_flags_and_empty_volume_are_never_written(self):
+        for case in ("duplicate", "flags", "reserved", "empty", "type", "nested"):
+            with self.subTest(case=case):
+                s, volume = make_session()
+                state = s.root_items[1].items[1]
+                if case == "duplicate":
+                    state.items.append(make_block(1, 0x260a, [initial_volume_payload()]))
+                elif case == "flags":
+                    volume.items[0][14] = 4
+                elif case == "reserved":
+                    volume.items[0][20] = 1
+                elif case == "empty":
+                    volume.items[0] = bytearray.fromhex("014601000e00000000000000000002000000000000000000")
+                elif case == "type":
+                    volume.block_type = 3
+                elif case == "nested":
+                    s.root_items[1].items[1] = make_block(2, 0x260c, [state])
+                before = [r.to_bytes()[0] for r in s.root_items]
+                with self.assertRaises(ValueError):
+                    s.add_volume_node("VISIBLE TRACK", 0, 0, 1, 0, 6)
+                self.assertEqual([r.to_bytes()[0] for r in s.root_items], before)
+
+    def test_principal_lane_must_not_fall_back_to_the_next_automation(self):
+        from tests.test_volume_read import read_session, state
+
+        for case in ("valid", "missing", "duplicate", "selector", "ownership"):
+            with self.subTest(case=case):
+                s = read_session()
+                slots = s._root_blocks(0x2624)[0].get_all_blocks(0x261c)
+                for slot, name in zip(slots, (b"FIRST", b"SECOND")):
+                    slot.get_all_blocks(0x2619)[0].items[0] = struct.pack("<I", len(name)) + name
+                g = state(s)
+                target, sibling = g.items[4], g.items[6]
+                if case == "missing": del g.items[4:6]
+                elif case == "duplicate": g.items[4:4] = [sibling, bytes([1])]
+                elif case == "selector": g.items[3] = bytes([0])
+                elif case == "ownership":
+                    parent = slots[0].get_all_blocks(0x261b)[0]
+                    parent.items.remove(g)
+                    slots[0].items.append(g)
+                before = [r.to_bytes()[0] for r in s.root_items]
+                if case == "valid":
+                    self.assertEqual(s.add_volume_node("FIRST", 0, 0, 1, 0, 6), 2)
+                    self.assertEqual(nodes(target), [(0, 0), (48048, 60)])
+                else:
+                    with self.assertRaises(ValueError):
+                        s.add_volume_node("FIRST", 0, 0, 1, 0, 6)
+                    self.assertEqual([r.to_bytes()[0] for r in s.root_items], before)
+                self.assertEqual(nodes(sibling), [(0, 0)])
+
+    def test_named_mixers_are_matched_by_identity_not_playlist_or_slot_order(self):
+        from tests.test_volume_read import read_session, state
+
+        s = read_session()
+        slots = s._root_blocks(0x2624)[0]
+        slots.items[1:] = reversed(slots.items[1:])
+        for row in slots.items[1:]:
+            row.get_all_blocks(0x2619)[0].items[0] = struct.pack("<I", 3) + b"OLD"
+        s.add_volume_node("FIRST", 0, 0, 1, 0, 6)
+        self.assertEqual(nodes(state(s, 0).items[4]), [(0, 0)])
+        self.assertEqual(nodes(state(s, 1).items[4]), [(0, 0), (48_048, 60)])
+        previous = slots.to_bytes()[0]
+        with self.assertRaises(ValueError):
+            s.add_volume_node("OLD", 0, 0, 1, 0, 3)
+        self.assertEqual(previous, slots.to_bytes()[0])
+
+    def test_missing_or_ambiguous_identity_cannot_fall_back_to_ordinals(self):
+        from tests.test_volume_read import read_session
+
+        for case in ("unlinked", "duplicate", "absent"):
+            with self.subTest(case=case):
+                s = read_session()
+                root = s._root_blocks(0x2107)[0]
+                if case == "absent":
+                    s.root_items.remove(root)
+                else:
+                    value = bytearray(root.items[1].items[0])
+                    value[-24:-16] = (b"bad-link" if case == "unlinked"
+                                      else root.items[2].items[0][-24:-16])
+                    root.items[1].items[0] = value
+                before = [b.to_bytes()[0] for b in s.root_items]
+                with self.assertRaises(ValueError):
+                    s.add_volume_node("FIRST", 0, 0, 1, 0, 6)
+                self.assertEqual(before, [b.to_bytes()[0] for b in s.root_items])
+
     def test_visible_timeline_name_maps_to_stale_internal_name(self):
         session, volume = make_session()
 

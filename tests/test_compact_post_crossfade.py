@@ -26,6 +26,27 @@ def snapshot(session):
 
 
 class CompactPostCrossfadeTests(unittest.TestCase):
+    def test_additional_native_pre_roll_widths_are_read_only(self):
+        for a, b, pre, length in ((1, 2, 64, 256), (3, 3, 70_000, 90_000)):
+            raw = (bytes(5) + bytes([b * 16 + a, 0, 0]) + pre.to_bytes(a, "little")
+                   + length.to_bytes(b, "little") + b"\x01\x01" + bytes(20))
+            session = make_crossfade_session()
+            session.root_items[-1].items[1].items[0] = bytearray(raw)
+            before = snapshot(session)
+            row, = [r for r in session.get_timeline_clips() if r["is_fade"]]
+            self.assertEqual(row["start_samples"], 100000 - pre)
+            self.assertEqual(row["length_samples"], length)
+            for name in ("LEFT", "RIGHT"):
+                with self.assertRaisesRegex(NotImplementedError, "crossfade"):
+                    session.move_clip(name, 0, 0, 8, 0)
+            self.assertEqual(snapshot(session), before)
+            for offset in (5, 8+a+b):
+                bad = bytearray(raw)
+                bad[offset] ^= 1
+                session.root_items[-1].items[1].items[0] = bad
+                with self.assertRaisesRegex(ValueError, "variable Crossfade"):
+                    session.get_timeline_clips()
+
     def test_native_width_values_use_anchor_as_start_and_prefer_right_clip(self):
         for duration in (1, 255, 256, 337, 675, 877, 2160, 65535):
             with self.subTest(duration=duration):

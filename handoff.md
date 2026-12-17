@@ -1,6 +1,50 @@
-# Handoff — état au 12 octobre 2026
+# Handoff — v1.7.0
 
-Ce document sert à reprendre le développement de `pt_api` sans perdre les connaissances acquises pendant l’audit. Il ne remplace ni la spécification technique ni les tests.
+Version du module et du paquet : 1.7.0. Ce document ne remplace pas [pt_format_specs.md](pt_format_specs.md). Les anciennes demandes d'intervention de l'historique sont périmées : **aucune action manuelle en attente**.
+
+## Reprise — audits communautaires
+
+- [#6 et PR de lecture](https://github.com/sebedard-creator/pt_api/issues/6) : lecture, édition contrôlée des cartes de tempo et de mesure, conversions musicales rationnelles; pas de copie unique choisie arbitrairement, pas de facteur ×40 universel. Une rampe native est une succession de paliers. Conserver l'origine musicale relative et les unités explicites. Édition à 44,1 et 48 kHz. Sur les cartes comportant d'autres unités que la noire, reprendre la liste de `get_tempo_map()`, en conservant toutes les positions et unités pour modifier uniquement les BPM.
+- [#5](https://github.com/sebedard-creator/pt_api/issues/5) : courbes de Clip Gain en coordonnées du média source. Déplacer ou rogner le début ne rebase pas les nœuds. Index validé depuis les largeurs; en type 5 compact la copie d'identité de 16 octets suit le terminateur. Noms identiques : exiger le nom et l'ordinal Audio `clip_id=`. Préserver un record partagé, les métadonnées statiques corroborées et les valeurs natives (−183/+177 dB pour des affichages −∞/+36 constatés). Aucun écrêtage déduit de l'interface.
+- [#4](https://github.com/sebedard-creator/pt_api/issues/4) : lecture et édition ciblées par profil. §4.3 : pistes et placements MIDI, notes actives, édition de hauteur sur séquence native non partagée. §10.14 : Inserts, copies de tables de contrôles compatibles, points de paramètres et Sends (y compris les listes clairsemées). §10.15 : routes, objets, beds, banques et coordonnées statiques sur les chemins vérifiés. Ne pas prendre l'ordinal d'une piste, d'un paramètre ou d'un clip pour une identité dans un autre espace. Ne pas généraliser ces résultats à la création de plugins, aux presets tiers, à la création d'objets ou à leur réaffectation.
+- Correctifs transversaux : limites du parseur en présence d'octets `5A` dans des champs bruts, événements en ticks, distinction fondu/audio/groupe, Sync Points, conservation des liens et identités en montage, relink sans écrasement de WAV et contrôles communs avant écriture. Le writer Volume à l'unité cible la piste par identité et sépare le fader principal des Sends. Lire les anciens descripteurs Audio 6 avec leurs éventuels slots MIDI de fin sans matérialiser les noms. Sur `0x2629/6 → 0x2628/2`, lire seulement le gain 0 dB implicite du dictionnaire vide corroboré (§9.2).
+- `_PointerTable` (§2.2) : utiliser les chemins et les vecteurs, **jamais** un scan des fenêtres de quatre octets dans une table native. Après suppression, vérifier aussi les références conservées. Les contrôles binaires des 126 sous-ensembles non triviaux d'un modèle de sept pistes donnent les noms attendus; les suppressions en deux étapes produisent les mêmes octets que la suppression groupée.
+
+### Compléments de JF Viguie — intégration contrôlée
+
+- L’origine de session (§1.4.1) est en images, pas en échantillons. `get_session_start()` et `set_session_start()` contrôlent les deux copies. Pas de déplacement implicite de la timeline. `get_video_clips()` (§4.4) ajoute l'origine et indexe les définitions vidéo, pas la liste des fichiers. Le nom physique rapproché par stem est indicatif.
+- Les graphes structurés fournissent `get_referenced_volumes()` et `get_timeline_clips(include_paths=True)` (§5.4). Le chemin est une référence enregistrée, pas une cible de relink. L’écriture reste sur ses propres profils stricts.
+- `move_clip_samples()` distingue les occurrences par échantillon de départ, piste et ordinal facultatifs. `make_clip_names_unique()` ne modifie que les noms de définitions Audio (§6.1).
+- `add_marker(profile="modern")` demande deux propriétés sur une règle compatible. Le modèle historique reste le défaut sur une règle vide. Les deux copies du commentaire, la suppression des points compatibles et la couleur primaire sont testées séparément (§8). L’empreinte à UUID neutralisé n’est pas une nouvelle validation d’import dans Pro Tools.
+- Variante compacte de `delete_tracks()` : mono vide seulement, identités et états corroborés (§4.1.2). Contrôles binaires sur deux sessions vidées en mémoire, deux choix de suppression chacune. Les originaux contenant de l’audio sont toujours refusés. Les 126 combinaisons non triviales du modèle historique à sept pistes ont également été comparées à des suppressions successives en ordre inverse : octets identiques.
+- Ne pas masquer le quartet bas de tout sélecteur de durée : les profils `0x22`, `0x32` et `0x33` observés ont un déplacement de Sync Point **avant** la durée (§5.1). Pas d’élargissement arbitraire des champs de montage, d’édition des variantes inconnues ni de reprise aveugle d’une association par rang lorsque les identités divergent. Les playlists anonymes AAF et le Volume disposent déjà de contrôles d’identité. Aucun utilitaire client ou média de tiers n'est nécessaire au fonctionnement.
+
+### Preuves et limites
+
+Le lot 1 du mainteneur (Pro Tools Ultimate 2024.3.1) est terminé. Les 12 entrées, sorties et sauvegardes retournées sont figées localement sous `tests/fixtures/tempo_gain_170/`, hors Git. **Ne pas redemander ce lot.** Les deux premiers candidats Tempo ne changeaient qu'une copie : Pro Tools les ouvrait en n'affichant que 120 BPM. Les sorties v2 à deux copies ont été confirmées, resauvegardées et relues : 3 et 76 événements. SHA-256 des retours :
+
+- Paliers : `eb66cf5e6ddfef343836f6e191c0d366b901194850f1f392293154b84ae5c471`.
+- Rampe : `2efbc29ddf650e6965d4f12911a6d234dbf0664eb05d6d99d450ba04efa7aaca`.
+
+Échantillons aux mesures 1/5/9 : 0/384000/768000 (120), 0/512000/1024000 (90), 0/384000/1152000 (paliers), 0/477739/891589 (rampe). Mesures 1/9/13 de la référence 3/4 : 0/768000/1056000. Le candidat Mesure ouvert a été normalisé en deux copies lors de la sauvegarde native; le writer désormais synchronisé a été comparé au retour, pas rouvert séparément. Les deux courbes de gain à deux et cinq nœuds ont été confirmées dans Pro Tools.
+
+Le lot 2 prérempli n'est pas un ensemble de comparaisons natives exploitables. Les contrôles supplémentaires reposent sur des cas synthétiques et les données publiques référencées dans la spécification. Les éditions MIDI, de mixage et du profil compact sont testées sur les octets, la sauvegarde/relecture et la restauration. Aucune affirmation de lecture audio, d'ouverture dans Pro Tools ou d'accès à un moteur Atmos sur cette machine. Ne pas prendre un refus contrôlé pour un succès fonctionnel.
+
+### Vérification locale
+
+- `python -B -W error -m unittest discover -s tests -q` : tests autonomes et références facultatives. Hors des données privées, seuls les tests signalés comme tels sont ignorés.
+- `python -B -W error -m scripts.audit_ptx_corpus .` : dédoublonnage, contrôle de l’origine, des chemins, volumes et placements vidéo, autres lectures, réapplication à l'identique et sauvegarde temporaire. `REFUSED` signale une opération hors contrat; `ERROR` signale un échec. `--strict` traite aussi les refus comme des échecs. Les anciens candidats contradictoires demeurent des contrôles négatifs.
+- `python -m build` puis `python scripts/check_distribution.py dist` dans une copie propre. Exclure sessions, fichiers MIDI, médias et notes privées. Vérifier que le module et les métadonnées du paquet ont la même version avant toute publication.
+
+### Bilan du 17 décembre 2026
+
+- Suite complète avec les références locales : **869 tests réussis**. Copie sans données privées : 713 réussites et 156 tests facultatifs ignorés sur chacune des versions Python 3.8, 3.11, 3.12 et 3.14 sous Windows. Contrôle des deux distributions (sources et wheel), puis installation et import locaux du wheel. Version lors de l’audit avant passage à 1.7.0 : `1.6.3`. Les 81 fichiers Python contrôlés passent la vérification syntaxique 3.8 et Pyflakes. Le paquet temporaire a été vérifié hors du dépôt : les nouvelles méthodes sont présentes. L’outil de construction signale une dépréciation du champ de licence au format table; traiter la migration de métadonnées et la compatibilité de construction 3.8 séparément, sans changer la licence.
+- **201 PTX réenregistrés sans changement, identiques octet pour octet** (165 locaux et 36 externes, dont des cas générés). Aucun échec inattendu. Douze refus ciblés sur onze fichiers, indépendants du contrôle de sauvegarde à l'identique. Le diagnostic des cartes distingue lecture (`read`) et modification (`edit`). Nouvelle couverture du script : 201 origines, quatre placements vidéo, 1 026 chemins audio résolus (fondus inclus), 183 références de volumes après dédoublonnage par session. Aucun nouveau refus. Les passages de lecture ne valent pas certification de l’ensemble des écritures dans Pro Tools.
+- Contrôle complémentaire sur copies temporaires : 198 sessions modifiées (162 locales et 36 externes), rouvertes et restaurées à l’octet près. Les 244 modifications vérifiées portent sur 196 tempos, 4 cartes de mesure explicites et 44 gains non partagés. Les trois tables de pointeurs endommagées ont été exclues de cet essai d’écriture.
+- Neuf refus locaux : trois tables de pointeurs endommagées, deux références de fondu orphelines, trois anciens candidats avec cartes musicales contradictoires et un profil de gain en lecture seule avec Sync Point.
+- Trois refus sur deux PTX externes : une carte avec mesure raccourcie est lisible mais non modifiable ; un cas généré contient à la fois une numérotation de mesures incohérente et deux valeurs incompatibles pour un niveau de Send. Ne pas « réparer » ces données en choisissant arbitrairement une copie.
+
+## Historique — les statuts et consignes ci-dessous ne sont pas des actions en attente
 
 ## Livraison préparée — v1.6.3
 

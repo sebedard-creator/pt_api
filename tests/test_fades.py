@@ -86,6 +86,21 @@ def event_payload(event):
 
 
 class FadeTests(unittest.TestCase):
+    def test_interior_and_ambiguous_anchors_are_rejected_before_writing(self):
+        for kind, ss in (("in", 0), ("out", 1)):
+            for ambiguous in (False, True):
+                session, _, track = make_session()
+                if ambiguous:
+                    track.items.insert(1, make_audio_event(0))
+                    struct.pack_into("<I", track.items[0], 4 + len("TRACK"), 2)
+                before = [root.to_bytes()[0] for root in session.root_items]
+                anchor = (ss, 0) if ambiguous else (0, 12)
+                with self.subTest(kind=kind, ambiguous=ambiguous), self.assertRaisesRegex(
+                        ValueError, "unique audio clip"):
+                    session.add_fade("TRACK", "TARGET", 0, 0, *anchor,
+                                     fade_type=kind, duration_ff=1)
+                self.assertEqual(before, [root.to_bytes()[0] for root in session.root_items])
+
     def test_fade_in_points_to_geometry_and_precedes_audio(self):
         session, geometry_list, track = make_session()
 

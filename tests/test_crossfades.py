@@ -2,6 +2,7 @@ import struct
 import unittest
 
 from pt_api import PTBlock, ProToolsSession
+from tests.test_split import block, clip_definition, event, make_session as split_session
 
 
 def make_session(declared_count=0, actual_count=0):
@@ -38,6 +39,38 @@ def make_event(clip_id, timestamp):
 
 
 class CrossfadePreflightTests(unittest.TestCase):
+    def test_full_split_fade_ignores_colliding_group_and_preserves_gain(self):
+        group = event(2)
+        group.items[1] = bytes((0, 0, 1))
+        original = group.to_bytes()[0]
+        session, _, track = split_session(timeline_events=[group, event(0, 10000)])
+        session.root_items.extend([block(1, 0x2630, [bytes(4)]), block(1, 0x2637, [bytes(4)])])
+        session.set_clip_gain("CLIP", -6)
+        session.add_crossfade("AUDIO TRACK", "CLIP", 0, 0, 5, 0, 0, 0, 1, 0)
+        self.assertEqual(track.items[1].to_bytes()[0], original)
+        self.assertEqual([x.items[0].items[0][33] for x in track.items[1:-1]], [0, 0, 1, 1])
+        fade, = [row for row in session.get_timeline_clips() if row["is_fade"]]
+        self.assertEqual((fade["clip_name"], fade["start_samples"], fade["end_samples"]),
+                         ("CLIP-02", 216000, 264000))
+        for name in ("CLIP-01", "CLIP-02"):
+            self.assertEqual(session.get_clip_gain_automation(name)[0]["db"], -6)
+
+    def test_sample_accurate_handle_checks_and_rollback(self):
+        for start, length, valid in ((24000, 48000, True), (24001, 48000, False),
+                                     (24000, 47999, False)):
+            s, _, _ = split_session(length=length, timeline_events=[event(0, start)])
+            s.root_items.append(block(1, 0x2630, [bytes(4)]))
+            before = [x.to_bytes()[0] for x in s.root_items]
+            args = ("AUDIO TRACK", "CLIP", 0, 0, 1, 0, 0, 0, 1, 0)
+            if valid:
+                s.add_crossfade(*args)
+                row, = [x for x in s.get_timeline_clips() if x["is_fade"]]
+                self.assertEqual((row["start_samples"], row["end_samples"]), (24000, 72000))
+            else:
+                with self.assertRaisesRegex(ValueError, "beyond the original clip"):
+                    s.add_crossfade(*args)
+                self.assertEqual([x.to_bytes()[0] for x in s.root_items], before)
+
     def test_zero_duration_is_rejected_before_implementation(self):
         session = make_session()
         called = []
@@ -89,7 +122,7 @@ class CrossfadePreflightTests(unittest.TestCase):
         # index, not the parent clip ID returned by split_clip().
         session = make_session(declared_count=1, actual_count=1)
         left = make_event(1, 0)
-        right = make_event(2, 1_000)
+        right = make_event(2, 48_048)
         track_name = b"TRACK"
         track_header = bytearray(
             struct.pack("<I", len(track_name)) + track_name + struct.pack("<I", 2)
@@ -99,7 +132,9 @@ class CrossfadePreflightTests(unittest.TestCase):
         timeline = PTBlock(2, 0x1054, 1)
         timeline.items = [bytearray(struct.pack("<I", 1)), track]
         session.root_items.append(timeline)
-        session.split_clip = lambda *args: (0, 1, 2, 1_000)
+        session.root_items.append(block(1, 0x262a, [struct.pack("<I", 3)] +
+                                        [clip_definition(str(i), i, 48048) for i in range(3)]))
+        session.split_clip = lambda *args: (0, 1, 2, 48_048)
 
         session._add_crossfade_impl(
             "TRACK", "CLIP", 0, 0, 1, 0, 0, 0, 1, 0
@@ -142,6 +177,8 @@ class CrossfadePreflightTests(unittest.TestCase):
         timeline = PTBlock(2, 0x1054, 1)
         timeline.items = [bytearray(struct.pack("<I", 1)), track]
         session.root_items.append(timeline)
+        session.root_items.append(block(1, 0x262a, [struct.pack("<I", 3)] +
+                                        [clip_definition(str(i), i, 48048) for i in range(3)]))
         session.split_clip = lambda *args: (0, 1, 2, 1_000)
         original_tree = [
             item.to_bytes(False, 20)[0]

@@ -100,6 +100,58 @@ def make_session(definitions, playlists, geometries=(), extra_clip_items=()):
 
 
 class TimelineReadTests(unittest.TestCase):
+    def test_zero_playlist_map_is_not_a_missing_or_malformed_map(self):
+        for definitions in ([], [definition("BIN ONLY")]):
+            session = make_session(definitions, [])
+            self.assertEqual(session.get_tracks(), [])
+            for include in (True, False):
+                self.assertEqual(session.get_timeline_clips(include_fades=include), [])
+            with self.assertRaises(ValueError):
+                session._validated_main_timeline_events()
+            session._root_blocks(0x1054)[0].items[0][0] = 1
+            with self.assertRaisesRegex(ValueError, "track count"):
+                session.get_timeline_clips()
+            session.root_items.remove(session._root_blocks(0x1054)[0])
+            with self.assertRaisesRegex(ValueError, "No main track map"):
+                session.get_timeline_clips()
+
+    def test_empty_map_still_checks_fade_catalogue(self):
+        session = make_session([], [])
+        session._root_blocks(0x2630)[0].items[0][0] = 1
+        with self.assertRaisesRegex(ValueError, "geometry count"):
+            session.get_timeline_clips()
+        self.assertEqual(session.get_timeline_clips(include_fades=False), [])
+
+    def test_uint24_fade_in_is_not_truncated_or_detached(self):
+        for duration, shape in ((4_800, 1), (230_000, 2)):
+            payload = bytearray(23)
+            payload[5] = 0x30
+            payload[8:11] = duration.to_bytes(3, "little")
+            payload[11:13] = bytes((3, shape))
+            s = make_session([definition("TAKE", 240_000)],
+                             [playlist("TRACK", [event(0, 0, 1), event(0, 0)])],
+                             [geometry(payload)])
+            before = [root.to_bytes()[0] for root in s.root_items]
+            fade = next(r for r in s.get_timeline_clips() if r["is_fade"])
+            self.assertEqual((fade["start_samples"], fade["end_samples"]), (0, duration))
+            with self.assertRaisesRegex(NotImplementedError, "attached fades"):
+                s.move_clip("TAKE", 0, 0, 10, 0)
+            with self.assertRaisesRegex(ValueError, "fade already exists"):
+                s.add_fade("TRACK", "TAKE", 0, 0, 0, 0, fade_type="in", duration_ff=1)
+            self.assertEqual([root.to_bytes()[0] for root in s.root_items], before)
+
+    def test_uint24_fade_in_rejects_wrong_markers_padding_and_zero_duration(self):
+        for index in (0, 5, 7, 9, 11, 12, 22):
+            payload = bytearray(23)
+            payload[5], payload[9], payload[11], payload[12] = 0x30, 1, 3, 2
+            payload[index] = 0 if payload[index] else 1
+            s = make_session([definition("TAKE")],
+                             [playlist("TRACK", [event(0, 0, 1), event(0, 0)])],
+                             [geometry(payload)])
+            with self.assertRaisesRegex(ValueError, "Fade In"):
+                s.get_timeline_clips()
+            self.assertEqual(len(s.get_timeline_clips(False)), 1)
+
     def test_uint24_fade_out_native_extents_at_25_and_23976(self):
         for rate, start, duration in (
             (0x02, 1_728_000_000, 96_192),
@@ -248,7 +300,7 @@ class TimelineReadTests(unittest.TestCase):
 
         self.assertEqual(session.get_timeline_clips(), [])
 
-    def test_observed_alternate_audio_secondary_prefix_is_supported(self):
+    def test_other_event_envelopes_keep_their_secondary_prefix_contract(self):
         session = make_session(
             [definition("ORDINARY")],
             [playlist("TRACK", [event(0, 100, secondary_prefix=1)])],
@@ -259,6 +311,57 @@ class TimelineReadTests(unittest.TestCase):
 
         self.assertEqual(len(result), 1)
         self.assertEqual(result[0]["clip_name"], "ORDINARY")
+
+    def test_native_fade_namespace_wins_over_colliding_clip_even_at_type_03(self):
+        for version in (2, 3):
+            with self.subTest(version=version):
+                clip = event(0, 100)
+                out = event(0, 192_100, secondary_prefix=1)
+                for e in (clip, out):
+                    e.block_type = version
+                    e.items[0].block_type = 10
+                    e.items[-1] = e.items[-1][:version]
+                payload = bytes.fromhex(
+                    "000000000022000080258025020100000000000000000000000000"
+                )
+                s = make_session([definition("ONE", 192_000)],
+                                 [playlist("TRACK", [clip, out])], [geometry(payload)])
+                before = [root.to_bytes()[0] for root in s.root_items]
+                rows = s.get_timeline_clips()
+                self.assertEqual([(r["is_fade"], r["start_samples"], r["end_samples"])
+                                  for r in rows], [(False, 100, 192_100),
+                                                   (True, 182_500, 192_100)])
+                self.assertEqual(s.get_timeline_clips(False), rows[:1])
+                self.assertEqual([root.to_bytes()[0] for root in s.root_items], before)
+                if version == 2:
+                    with self.assertRaisesRegex(ValueError, "secondary"):
+                        s.mute_clip("ONE")
+                else:
+                    with self.assertRaisesRegex(NotImplementedError, "attached fades"):
+                        s.move_clip("ONE", 0, 0, 8, 0)
+                    self.assertEqual(s.mute_clip("ONE"), 1)
+                    self.assertEqual(out.items[0].items[0][0], 0)
+
+    def test_native_alternate_fade_with_missing_geometry_is_not_an_audio_clip(self):
+        out = event(0, 1_000, secondary_prefix=1)
+        out.items[0].block_type = 10
+        s = make_session([definition("ONE")],
+                         [playlist("TRACK", [event(0, 0), out])], geometries=None)
+        with self.assertRaisesRegex(ValueError, "geometry list"):
+            s.get_timeline_clips()
+        self.assertEqual(len(s.get_timeline_clips(False)), 1)
+
+    def test_native_type_01_muted_audio_is_not_a_fade(self):
+        take = event(0, 1_000, muted=True)
+        take.items[0].block_type = 10
+        take.items[0].items[0][15] = 1
+        s = make_session([definition("TAKE")], [playlist("TRACK", [take])], None)
+        self.assertEqual(s.get_timeline_clips(False), s.get_timeline_clips())
+        row, = s.get_timeline_clips()
+        self.assertTrue(row["muted"])
+        self.assertFalse(row["is_fade"])
+        with self.assertRaisesRegex(ValueError, "alternate"):
+            s.mute_clip("TAKE", False)
 
     def test_fade_extents_use_native_geometry_instead_of_parent_length(self):
         fade_in = bytearray(22)
