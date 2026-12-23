@@ -29,7 +29,7 @@ from fractions import Fraction
 
 logger = logging.getLogger(__name__)
 
-__version__ = "1.7.0"
+__version__ = "1.7.1"
 
 
 _TEMPLATE_AUDIO_IEEE_FLOAT_SUBFORMAT = bytes.fromhex(
@@ -965,6 +965,15 @@ RAW_PREFIX_PTX_CONTENT_TYPES = dict.fromkeys((
     0x1004, 0x1006, 0x1015, 0x1018, 0x1054, 0x1055, 0x1058, 0x2424, 0x2426,
     0x2603, 0x2624, 0x262a, 0x262c, 0x262e, 0x2630, 0x2634,
 ), 4)
+
+# 0x262f: raw size -> (selector, pre-cut width, total width). The 32-byte
+# Post profile shares the size but has no pre-cut field (selector 0x20).
+_VARIABLE_CROSSFADES = {
+    32: (0x11, 1, 1),
+    33: (0x21, 1, 2),
+    35: (0x32, 2, 3),
+    36: (0x33, 3, 3),
+}
 
 # Tempo layout research shared by KatzZero (GitHub issues #4/#6 and PR #7).
 # Framing, conversion origin, meter mirrors and write fields corroborated on
@@ -6028,13 +6037,17 @@ class ProToolsSession:
                         if placement["playlist"] is playlist
                         and placement["end"] == anchor_timestamp
                     ]
-                elif geometry_length in (32, 33, 34, 36):
-                    if geometry_length == 32:
+                elif geometry_length == 34 or geometry_length in _VARIABLE_CROSSFADES:
+                    if geometry_length == 32 and geometry_payload[5] != 0x11:
                         pre_roll = 0
                         length_samples = self._decode_compact_post_crossfade_length(
                             geometry_payload
                         )
                     elif geometry_length == 34:
+                        # A truncated 35-byte or padded 32-byte variable
+                        # geometry must not silently become a classic fade.
+                        if geometry_payload[5] in (0x11, 0x32):
+                            raise ValueError("Unsupported 0x262f variable Crossfade layout.")
                         pre_roll = struct.unpack_from("<H", geometry_payload, 8)[0]
                         length_samples = struct.unpack_from("<H", geometry_payload, 10)[0]
                     else:
@@ -7301,11 +7314,16 @@ class ProToolsSession:
 
     @staticmethod
     def _decode_variable_crossfade(payload):
-        """Read native UInt8/16 or UInt24/24 Equal Power spans."""
-        selector, a, b = {33: (0x21, 1, 2), 36: (0x33, 3, 3)}[len(payload)]
+        """Read only corroborated combinations of pre-cut and total widths."""
+        profile = _VARIABLE_CROSSFADES.get(len(payload))
+        if profile is None:
+            raise ValueError("Unsupported 0x262f variable Crossfade layout.")
+        selector, a, b = profile
         if (payload[:8] != bytes(5) + bytes([selector, 0, 0])
                 or payload[8+a+b:10+a+b] != b"\x01\x01"):
             raise ValueError("Unsupported 0x262f variable Crossfade layout.")
+        if selector in (0x11, 0x32) and payload[10+a+b:] != bytes(20):
+            raise ValueError("Unsupported 0x262f variable Crossfade tail.")
         pre = int.from_bytes(payload[8:8+a], "little")
         length = int.from_bytes(payload[8+a:8+a+b], "little")
         if not 0 < pre <= length:
@@ -7358,7 +7376,7 @@ class ProToolsSession:
                 raise ValueError("Invalid 0x262f fade geometry payload.")
             geometry_length = len(geometry.items[0])
             anchor = self._event_anchor(entry[3])
-            if geometry_length in (32, 33, 36) and anchor in (start_samples, end_samples):
+            if geometry_length in _VARIABLE_CROSSFADES and anchor in (start_samples, end_samples):
                 raise NotImplementedError(
                     f"Editing audio attached to a compact {geometry_length}-byte crossfade "
                     "is not verified."
@@ -10675,7 +10693,7 @@ class ProToolsSession:
             timeline_events
         )
         for entry, _, geometry in existing_fade_bindings:
-            if (entry[0] is b1052 and len(geometry.items[0]) in (32, 33, 36)
+            if (entry[0] is b1052 and len(geometry.items[0]) in _VARIABLE_CROSSFADES
                     and struct.unpack_from("<Q", entry[3], 7)[0]
                     in (event_start, event_end)):
                 raise NotImplementedError(

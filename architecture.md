@@ -1,6 +1,6 @@
 # Architecture logicielle de `pt_api`
 
-Vue d’ensemble de la v1.7.0. Voir [README.md](README.md) pour le contrat public et [pt_format_specs.md](pt_format_specs.md) pour les structures binaires, les profils et le catalogue des erreurs.
+Vue d’ensemble de la v1.7.1. Voir [README.md](README.md) pour le contrat public et [pt_format_specs.md](pt_format_specs.md) pour les structures binaires, les profils et le catalogue des erreurs.
 
 ## Objectif et périmètre
 

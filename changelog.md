@@ -1,5 +1,9 @@
 # Pro Tools API - Changelog
 
+## v1.7.1 — lecture des fondus enchaînés
+
+- **Lecture des fondus enchaînés** : `get_timeline_clips()` reconnaît deux variantes natives supplémentaires (32 octets `0x11` et 35 octets `0x32`) sans confondre la coupe avec le début du fondu ni tronquer les durées à 16 bits. Le mode audio seul reste inchangé. Ces variantes sont en lecture seule.
+
 ## v1.7.0 — tempo, Clip Gain, MIDI, mixage et vidéo
 
 - **Tempo et mesure** : lecture et édition de cartes natives à 44,1 et 48 kHz, conversions entre noires, mesures/temps et échantillons. Contrôle des copies racine et imbriquée, conservation du 4/4 implicite et de la fréquence de session. Les cartes avec pulsation non noire acceptent uniquement les changements de BPM, à structure identique. Les conversions évitent les arrondis intermédiaires et l'accumulation de toutes les sommes partielles lors d'une longue rampe.

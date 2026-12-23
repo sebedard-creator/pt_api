@@ -1,6 +1,11 @@
-# Handoff — v1.7.0
+# Handoff — v1.7.1
 
-Version du module et du paquet : 1.7.0. Ce document ne remplace pas [pt_format_specs.md](pt_format_specs.md). Les anciennes demandes d'intervention de l'historique sont périmées : **aucune action manuelle en attente**.
+Version du module et du paquet : 1.7.1. Ce document ne remplace pas [pt_format_specs.md](pt_format_specs.md). Les anciennes demandes d'intervention de l'historique sont périmées : **aucune action manuelle en attente**.
+
+## v1.7.1 — lecture des fondus enchaînés
+
+- Fondus enchaînés (§7.1) : deux profils `0x262f` supplémentaires en lecture seule. Distinguer `32/0x11` de `32/0x20` et conserver les trois octets de durée du `35/0x32`. Garder les protections sur les deux bords, même sans lien explicite. Régression autonome : `tests/test_compact_post_crossfade.py`.
+- Vérification sur quatre sessions natives à 48 kHz : 21 raccords conformes au relevé à l’échantillon près (2 courts et 19 longs), 1 226 placements audio et 520 fondus au total. Copies sauvegardées par l’API identiques aux originaux et relues avec les mêmes lignes. Aucun test de rendu de la courbe ni d’écriture de nouveaux fondus de ces profils dans Pro Tools.
 
 ## Reprise — audits communautaires
 

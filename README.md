@@ -2,6 +2,10 @@ Thank you to **Damien Zammit and Robin Gareus**, creators of [ptformat](https://
 
 # pt_api
 
+## [v1.7.1](https://github.com/sebedard-creator/pt_api/releases/tag/v1.7.1) — Crossfade reading fix
+
+`get_timeline_clips()` now reads two more native crossfade layouts that previously stopped timeline loading. It reports the exact start, duration and end in samples, including asymmetric fades and durations above 65,535 samples. These layouts are read-only. Audio-only reads (`include_fades=False`) are unchanged.
+
 ## [v1.7.0](https://github.com/sebedard-creator/pt_api/releases/tag/v1.7.0) — Musical timing, MIDI, mixing and video
 
 - **Tempo and Clip Gain:** read and edit tempo and meter maps, convert bars and beats to samples, and edit gain envelopes in source coordinates.
